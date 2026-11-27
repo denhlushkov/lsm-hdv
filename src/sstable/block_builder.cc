@@ -8,8 +8,8 @@
 namespace lsm {
 
 BlockBuilder::BlockBuilder(int restart_interval, const Comparator* comparator)
-    : restart_interval_(std::max(restart_interval, 1)),
-      comparator_(comparator) {
+    : restart_interval_(restart_interval), comparator_(comparator) {
+  assert(restart_interval >= 1);
   Reset();
 }
 
@@ -18,7 +18,6 @@ void BlockBuilder::Reset() {
   restarts_.clear();
   restarts_.push_back(0);  // the first restart point is at offset 0
   counter_ = 0;
-  num_entries_ = 0;
   finished_ = false;
   last_key_.clear();
 }
@@ -31,7 +30,7 @@ size_t BlockBuilder::CurrentSizeEstimate() const {
 void BlockBuilder::Add(std::string_view key, std::string_view value) {
   assert(!finished_);
   assert(counter_ <= restart_interval_);
-  assert(num_entries_ == 0 || comparator_ == nullptr ||
+  assert(buffer_.empty() || comparator_ == nullptr ||
          comparator_->Compare(key, last_key_) > 0);
 
   size_t shared = 0;
@@ -47,6 +46,8 @@ void BlockBuilder::Add(std::string_view key, std::string_view value) {
   }
   const size_t non_shared = key.size() - shared;
 
+  // The casts are safe: TableBuilder::Add bounds keys and values by the
+  // engine-wide limits (kMaxKeySize, kMaxValueSize).
   PutVarint32(&buffer_, static_cast<uint32_t>(shared));
   PutVarint32(&buffer_, static_cast<uint32_t>(non_shared));
   PutVarint32(&buffer_, static_cast<uint32_t>(value.size()));
@@ -57,7 +58,6 @@ void BlockBuilder::Add(std::string_view key, std::string_view value) {
   last_key_.append(key.data() + shared, non_shared);
   assert(last_key_ == key);
   ++counter_;
-  ++num_entries_;
 }
 
 std::string_view BlockBuilder::Finish() {

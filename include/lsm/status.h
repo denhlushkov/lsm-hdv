@@ -1,6 +1,7 @@
 // Status: result of an operation (design doc, section 5).
 #pragma once
 
+#include <iosfwd>
 #include <string>
 #include <string_view>
 
@@ -12,9 +13,14 @@ enum class StatusCode {
   kCorruption = 2,
   kIOError = 3,
   kInvalidArgument = 4,
+  // Extension over the design doc: a file written by a newer format version
+  // (distinguishable from a damaged file).
+  kNotSupported = 5,
 };
 
-class Status {
+// [[nodiscard]]: an ignored Status is a compiler warning. Deliberate
+// "best effort" calls say so with IgnoreError().
+class [[nodiscard]] Status {
  public:
   Status() : code_(StatusCode::kOk) {}
   Status(StatusCode code, std::string_view msg) : code_(code), msg_(msg) {}
@@ -32,6 +38,9 @@ class Status {
   static Status InvalidArgument(std::string_view msg = {}) {
     return Status(StatusCode::kInvalidArgument, msg);
   }
+  static Status NotSupported(std::string_view msg = {}) {
+    return Status(StatusCode::kNotSupported, msg);
+  }
 
   bool ok() const { return code_ == StatusCode::kOk; }
   bool is_not_found() const { return code_ == StatusCode::kNotFound; }
@@ -40,6 +49,7 @@ class Status {
   bool is_invalid_argument() const {
     return code_ == StatusCode::kInvalidArgument;
   }
+  bool is_not_supported() const { return code_ == StatusCode::kNotSupported; }
 
   StatusCode code() const { return code_; }
   const std::string& message() const { return msg_; }
@@ -47,9 +57,22 @@ class Status {
   // Human readable form, e.g. "Corruption: block checksum mismatch".
   std::string to_string() const;
 
+  // Marks a status as deliberately ignored (best-effort clean-up paths).
+  void IgnoreError() const {}
+
+  friend bool operator==(const Status& a, const Status& b) {
+    return a.code_ == b.code_ && a.msg_ == b.msg_;
+  }
+
  private:
   StatusCode code_;
   std::string msg_;
 };
+
+// Name of a code, e.g. "kCorruption".
+const char* StatusCodeName(StatusCode code);
+
+std::ostream& operator<<(std::ostream& os, StatusCode code);
+std::ostream& operator<<(std::ostream& os, const Status& s);
 
 }  // namespace lsm

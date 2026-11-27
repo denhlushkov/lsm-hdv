@@ -1,5 +1,7 @@
 #include "sstable/table.h"
 
+#include <cassert>
+
 #include "db/dbformat.h"
 #include "filter/bloom_filter.h"
 #include "sstable/block.h"
@@ -7,6 +9,11 @@
 #include "util/coding.h"
 
 namespace lsm {
+
+void TableBlockCache::MakeKey(uint64_t block_offset, char* key) const {
+  EncodeFixed64(key, id_);
+  EncodeFixed64(key + 8, block_offset);
+}
 
 Status Table::Open(const TableOptions& options,
                    std::unique_ptr<RandomAccessFile> file, uint64_t file_size,
@@ -28,6 +35,18 @@ Status Table::Open(const TableOptions& options,
   if (!s.ok()) {
     return s;
   }
+  if (footer.comparator_id() !=
+      Footer::ComparatorId(options.comparator->Name())) {
+    return Status::InvalidArgument(
+        std::string("sstable was written with another comparator than ") +
+        options.comparator->Name());
+  }
+  const bool filter_on_user_key =
+      (footer.flags() & Footer::kFlagFilterOnUserKey) != 0;
+  if (filter_on_user_key != options.filter_on_user_key) {
+    return Status::InvalidArgument(
+        "sstable was written with another filter mode");
+  }
 
   // Meta blocks are always verified: they are read once per table.
   const uint64_t data_limit = file_size - Footer::kEncodedLength;
@@ -37,9 +56,10 @@ Status Table::Open(const TableOptions& options,
   if (!s.ok()) {
     return s;
   }
-  auto index_block = std::make_shared<Block>(std::move(index_contents));
-  if (!index_block->ok()) {
-    return Status::Corruption("malformed index block");
+  std::shared_ptr<const Block> index_block;
+  s = Block::Create(std::move(index_contents), &index_block);
+  if (!s.ok()) {
+    return Status::Corruption("malformed index block: " + s.message());
   }
 
   std::string filter;
@@ -64,7 +84,6 @@ Table::Table(const TableOptions& options,
       file_(std::move(file)),
       file_size_(file_size),
       cache_(cache),
-      cache_id_(cache != nullptr ? cache->NewId() : 0),
       index_block_(std::move(index_block)),
       filter_(std::move(filter)) {}
 
@@ -88,35 +107,38 @@ Status Table::ReadDataBlock(std::string_view encoded_handle,
   if (!s.ok()) {
     return s;
   }
+  const uint64_t data_limit = file_size_ - Footer::kEncodedLength;
 
-  // Cache key: table id + block offset (16 bytes).
-  char cache_key[16];
-  if (cache_ != nullptr) {
-    EncodeFixed64(cache_key, cache_id_);
-    EncodeFixed64(cache_key + 8, handle.offset());
-    auto cached = cache_->LookupAs<Block>(std::string_view(cache_key, 16));
-    if (cached) {
-      cache_hits_.fetch_add(1, std::memory_order_relaxed);
-      *block = std::move(cached);
-      return Status::OK();
+  if (auto cached = cache_.Lookup(handle.offset())) {
+    if (options_.paranoid_cache_checks) {
+      std::string fresh;
+      s = ReadBlock(file_.get(), data_limit, handle, /*verify_checksum=*/true,
+                    &fresh);
+      if (!s.ok()) {
+        return s;
+      }
+      if (fresh != cached->contents()) {
+        return Status::Corruption("block cache returned another block");
+      }
     }
+    cache_hits_.fetch_add(1, std::memory_order_relaxed);
+    *block = std::move(cached);
+    return Status::OK();
   }
 
   std::string contents;
-  s = ReadBlock(file_.get(), file_size_ - Footer::kEncodedLength, handle,
-                options_.verify_checksums, &contents);
+  s = ReadBlock(file_.get(), data_limit, handle, options_.verify_checksums,
+                &contents);
   if (!s.ok()) {
     return s;
   }
   block_reads_.fetch_add(1, std::memory_order_relaxed);
-  auto new_block = std::make_shared<Block>(std::move(contents));
-  if (!new_block->ok()) {
-    return Status::Corruption("malformed data block");
+  std::shared_ptr<const Block> new_block;
+  s = Block::Create(std::move(contents), &new_block);
+  if (!s.ok()) {
+    return Status::Corruption("malformed data block: " + s.message());
   }
-  if (cache_ != nullptr) {
-    cache_->Insert(std::string_view(cache_key, 16), new_block,
-                   new_block->size());
-  }
+  cache_.Insert(handle.offset(), new_block);
   *block = std::move(new_block);
   return Status::OK();
 }
@@ -152,18 +174,14 @@ Status Table::InternalGet(
   return block_iter->status();
 }
 
-Status Table::Get(std::string_view key, std::string* value) const {
-  bool found = false;
-  Status s = InternalGet(key, [&](std::string_view k, std::string_view v) {
+Status Table::Get(std::string_view key, std::string* value, bool* found) const {
+  *found = false;
+  return InternalGet(key, [&](std::string_view k, std::string_view v) {
     if (options_.comparator->Compare(k, key) == 0) {
       value->assign(v.data(), v.size());
-      found = true;
+      *found = true;
     }
   });
-  if (!s.ok()) {
-    return s;
-  }
-  return found ? Status::OK() : Status::NotFound();
 }
 
 TableReadStats Table::GetStats() const {
@@ -175,7 +193,7 @@ TableReadStats Table::GetStats() const {
 }
 
 // Two-level iterator: walks the index block and, for each index entry, the
-// data block it points to.
+// data block it points to. Errors are sticky (see lsm/iterator.h).
 class TableIterator final : public Iterator {
  public:
   explicit TableIterator(std::shared_ptr<const Table> table)
@@ -183,9 +201,14 @@ class TableIterator final : public Iterator {
         index_iter_(NewBlockIterator(table_->index_block_,
                                      table_->options_.comparator)) {}
 
-  bool Valid() const override { return data_iter_ && data_iter_->Valid(); }
+  bool Valid() const override {
+    return status_.ok() && data_iter_ && data_iter_->Valid();
+  }
 
   void SeekToFirst() override {
+    if (!status_.ok()) {
+      return;
+    }
     index_iter_->SeekToFirst();
     InitDataBlock();
     if (data_iter_) {
@@ -195,6 +218,9 @@ class TableIterator final : public Iterator {
   }
 
   void Seek(std::string_view target) override {
+    if (!status_.ok()) {
+      return;
+    }
     index_iter_->Seek(target);
     InitDataBlock();
     if (data_iter_) {
@@ -204,24 +230,27 @@ class TableIterator final : public Iterator {
   }
 
   void Next() override {
+    assert(Valid());
     data_iter_->Next();
     SkipEmptyDataBlocksForward();
   }
 
-  std::string_view key() const override { return data_iter_->key(); }
-  std::string_view value() const override { return data_iter_->value(); }
-
-  Status status() const override {
-    if (!index_iter_->status().ok()) {
-      return index_iter_->status();
-    }
-    if (data_iter_ && !data_iter_->status().ok()) {
-      return data_iter_->status();
-    }
-    return status_;
+  std::string_view key() const override {
+    assert(Valid());
+    return data_iter_->key();
   }
+  std::string_view value() const override {
+    assert(Valid());
+    return data_iter_->value();
+  }
+  Status status() const override { return status_; }
 
  private:
+  void Fail(const Status& s) {
+    status_ = s;
+    data_iter_.reset();
+  }
+
   void InitDataBlock() {
     if (!index_iter_->Valid()) {
       data_iter_.reset();
@@ -238,12 +267,13 @@ class TableIterator final : public Iterator {
   void SkipEmptyDataBlocksForward() {
     while (!data_iter_ || !data_iter_->Valid()) {
       if (data_iter_ && !data_iter_->status().ok()) {
-        // Remember the error and stop: a corrupted table is not skipped.
-        status_ = data_iter_->status();
-        data_iter_.reset();
+        Fail(data_iter_->status());  // a corrupted table is not skipped
         return;
       }
       if (!index_iter_->Valid()) {
+        if (!index_iter_->status().ok()) {
+          Fail(index_iter_->status());
+        }
         data_iter_.reset();
         return;
       }

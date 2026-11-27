@@ -1,46 +1,89 @@
 // Internal key format shared by the MemTable and SSTables.
 //
-//   internal_key := user_key | fixed64(sequence << 8 | type)
+//   internal_key := user_key | tag
+//   tag          := fixed64(sequence << 8 | type)        (8 bytes, LE)
 //
 // Internal keys are ordered by user key ascending, then by sequence number
 // descending, so the newest version of a key is met first during a scan.
+// "Tag" always means these 8 bytes; "trailer" is reserved for the CRC that
+// follows an SSTable block.
 #pragma once
 
 #include <cassert>
+#include <compare>
 #include <cstdint>
 #include <string>
 #include <string_view>
 
 #include "lsm/comparator.h"
+#include "lsm/options.h"
 
 namespace lsm {
 
 using SequenceNumber = uint64_t;
 
-// The low 8 bits of the trailer hold the type, so sequence numbers are 56-bit.
+// The low 8 bits of the tag hold the type, so sequence numbers are 56-bit.
+// Valid sequence numbers are 1..kMaxSequenceNumber; 0 means "before any
+// write" (an empty database).
 inline constexpr SequenceNumber kMaxSequenceNumber =
     (uint64_t{1} << 56) - 1;
 
-// Values match the WAL record type byte (design doc, section 4.1).
+// The one enumeration of entry types. Values match the WAL record type byte
+// (design doc, section 4.1).
 enum ValueType : uint8_t {
   kTypeValue = 0x01,
   kTypeDeletion = 0x02,  // tombstone
 };
 
 // With sequence numbers ordered descending and ties broken by the packed
-// trailer, the seek target must use the largest type value.
+// tag, the seek target must use the largest type value.
 inline constexpr ValueType kValueTypeForSeek = kTypeDeletion;
 
-inline constexpr size_t kInternalKeyTrailerSize = 8;
+inline constexpr size_t kTagSize = 8;
 
 inline bool IsValidValueType(uint8_t t) {
   return t == kTypeValue || t == kTypeDeletion;
 }
 
-inline uint64_t PackSequenceAndType(SequenceNumber seq, ValueType t) {
+inline uint64_t PackTag(SequenceNumber seq, ValueType t) {
   assert(seq <= kMaxSequenceNumber);
   return (seq << 8) | static_cast<uint64_t>(t);
 }
+
+// Decoding counterpart of PackTag. The type byte is returned unchecked.
+struct UnpackedTag {
+  SequenceNumber sequence;
+  uint8_t type;
+};
+inline UnpackedTag UnpackTag(uint64_t tag) {
+  return UnpackedTag{tag >> 8, static_cast<uint8_t>(tag & 0xFF)};
+}
+
+// Size limits shared by every writer and reader pair of a format (WAL
+// writer and reader, MemTable, TableBuilder). Tests construct a writer and
+// its reader with one small EntryLimits to check the boundary cheaply.
+struct EntryLimits {
+  size_t max_key_size;
+  size_t max_value_size;
+};
+inline constexpr EntryLimits kDefaultEntryLimits{kMaxKeySize, kMaxValueSize};
+
+// Outcome of a point lookup in one source (MemTable or table): the M3 read
+// path stops at kFound and kDeleted and goes on to older data otherwise.
+enum class LookupResult {
+  kFound,       // newest visible version is a value
+  kDeleted,     // newest visible version is a tombstone: stop looking
+  kNotPresent,  // this source has no visible version: look in older data
+};
+
+// A file number (WAL, SSTable or manifest). A struct rather than an alias,
+// so a file number and a sequence number cannot be swapped silently.
+struct FileNumber {
+  uint64_t value = 0;
+  constexpr FileNumber() = default;
+  constexpr explicit FileNumber(uint64_t v) : value(v) {}
+  auto operator<=>(const FileNumber&) const = default;
+};
 
 struct ParsedInternalKey {
   std::string_view user_key;
@@ -59,48 +102,43 @@ std::string MakeInternalKey(std::string_view user_key, SequenceNumber seq,
 // Returns false if the input is too short or has an unknown type.
 bool ParseInternalKey(std::string_view internal_key, ParsedInternalKey* result);
 
-// Returns the user key part. Tolerates malformed (too short) keys by
-// returning an empty view, so corrupted input never reads out of bounds.
+// REQUIRES: internal_key is at least kTagSize bytes (callers validate keys
+// at the file boundary; inside the program a short key is a bug).
 inline std::string_view ExtractUserKey(std::string_view internal_key) {
-  if (internal_key.size() < kInternalKeyTrailerSize) {
-    return {};
-  }
-  return internal_key.substr(0, internal_key.size() - kInternalKeyTrailerSize);
+  assert(internal_key.size() >= kTagSize);
+  return internal_key.substr(0, internal_key.size() - kTagSize);
 }
 
 class InternalKeyComparator final : public Comparator {
  public:
-  explicit InternalKeyComparator(const Comparator* user_comparator)
-      : user_comparator_(user_comparator) {}
+  explicit InternalKeyComparator(const Comparator* user_comparator);
 
+  // REQUIRES: both keys are well formed (IsWellFormed); there is no
+  // fallback order for malformed keys.
   int Compare(std::string_view a, std::string_view b) const override;
-  const char* Name() const override { return "lsm.InternalKeyComparator"; }
+  // "lsm.InternalKeyComparator:" + the user comparator's name.
+  const char* Name() const override { return name_.c_str(); }
+  // At least kTagSize bytes and a known type.
+  bool IsWellFormed(std::string_view key) const override;
 
   const Comparator* user_comparator() const { return user_comparator_; }
 
  private:
   const Comparator* user_comparator_;
+  std::string name_;
 };
 
-// A key used for point lookups at a given sequence number. Holds the
-// MemTable form (length prefixed) of the internal key.
+// The internal key used for a point lookup of user_key at a sequence.
 class LookupKey {
  public:
-  LookupKey(std::string_view user_key, SequenceNumber sequence);
+  LookupKey(std::string_view user_key, SequenceNumber sequence)
+      : key_(MakeInternalKey(user_key, sequence, kValueTypeForSeek)) {}
 
-  // varint32(internal key length) | internal key
-  std::string_view memtable_key() const { return data_; }
-  std::string_view internal_key() const {
-    return std::string_view(data_).substr(key_start_);
-  }
-  std::string_view user_key() const {
-    return std::string_view(data_).substr(
-        key_start_, data_.size() - key_start_ - kInternalKeyTrailerSize);
-  }
+  std::string_view internal_key() const { return key_; }
+  std::string_view user_key() const { return ExtractUserKey(key_); }
 
  private:
-  std::string data_;
-  size_t key_start_;
+  std::string key_;
 };
 
 }  // namespace lsm

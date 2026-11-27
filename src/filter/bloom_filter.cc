@@ -2,26 +2,24 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
 
 #include "util/hash.h"
 
 namespace lsm {
 
 namespace {
-
-constexpr uint32_t kBloomSeed = 0xbc9f1d34;
 constexpr double kLn2 = 0.69314718055994530942;
-
-// Bit index of probe i: (h1 + i * h2) mod bits.
-inline uint64_t ProbeBit(uint64_t h1, uint64_t h2, int i, uint64_t bits) {
-  return (h1 + static_cast<uint64_t>(i) * h2) % bits;
-}
-
 }  // namespace
 
+std::optional<BloomFilterPolicy> BloomFilterPolicy::Create(int bits_per_key) {
+  if (bits_per_key < 1) {
+    return std::nullopt;
+  }
+  return BloomFilterPolicy(bits_per_key);
+}
+
 BloomFilterPolicy::BloomFilterPolicy(int bits_per_key)
-    : bits_per_key_(std::max(bits_per_key, 1)),
+    : bits_per_key_(bits_per_key),
       num_probes_(OptimalNumProbes(bits_per_key)) {}
 
 int BloomFilterPolicy::OptimalNumProbes(int bits_per_key) {
@@ -38,9 +36,9 @@ double BloomFilterPolicy::ExpectedFalsePositiveRate(double bits_per_key,
   return std::pow(1.0 - std::exp(-num_probes / bits_per_key), num_probes);
 }
 
-void BloomFilterPolicy::CreateFilter(const std::string_view* keys, size_t n,
+void BloomFilterPolicy::CreateFilter(std::span<const std::string_view> keys,
                                      std::string* dst) const {
-  size_t bits = n * static_cast<size_t>(bits_per_key_);
+  size_t bits = keys.size() * static_cast<size_t>(bits_per_key_);
   // Very small filters have a high false positive rate; enforce a minimum.
   bits = std::max(bits, kMinBits);
   const size_t bytes = (bits + 7) / 8;
@@ -50,8 +48,8 @@ void BloomFilterPolicy::CreateFilter(const std::string_view* keys, size_t n,
   dst->resize(init_size + bytes, 0);
   dst->push_back(static_cast<char>(num_probes_));
   auto* array = reinterpret_cast<uint8_t*>(dst->data() + init_size);
-  for (size_t i = 0; i < n; ++i) {
-    const Hash128 h = MurmurHash3_x64_128(keys[i], kBloomSeed);
+  for (const std::string_view key : keys) {
+    const Hash128 h = MurmurHash3_x64_128(key, kBloomSeed);
     for (int j = 0; j < num_probes_; ++j) {
       const uint64_t bit = ProbeBit(h.h1, h.h2, j, bits);
       array[bit / 8] = static_cast<uint8_t>(array[bit / 8] | (1u << (bit % 8)));
@@ -82,7 +80,7 @@ bool BloomFilterPolicy::KeyMayMatch(std::string_view key,
   return true;
 }
 
-FilterBlockBuilder::FilterBlockBuilder(const BloomFilterPolicy* policy)
+FilterBlockBuilder::FilterBlockBuilder(BloomFilterPolicy policy)
     : policy_(policy) {}
 
 void FilterBlockBuilder::AddKey(std::string_view key) {
@@ -105,7 +103,7 @@ std::string FilterBlockBuilder::Finish() {
     keys.emplace_back(keys_.data() + starts_[i], end - starts_[i]);
   }
   std::string result;
-  policy_->CreateFilter(keys, &result);
+  policy_.CreateFilter(keys, &result);
   keys_.clear();
   starts_.clear();
   return result;
