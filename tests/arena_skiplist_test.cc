@@ -1,6 +1,7 @@
 // Tests for the Arena and the SkipList (design doc, U-01 and section 4.2.2).
 #include <atomic>
 #include <cmath>
+#include <latch>
 #include <cstdint>
 #include <set>
 #include <thread>
@@ -99,7 +100,7 @@ TEST(SkipListTest, InsertAndLookup100kRandomKeys) {
   for (int i = 0; i < kN; ++i) {
     const Key key = rnd.Uniform(kRange);
     if (model.insert(key).second) {
-      list.Insert(key);
+      ASSERT_TRUE(list.Insert(key));
     }
   }
   EXPECT_EQ(list.Size(), model.size());
@@ -123,7 +124,7 @@ TEST(SkipListTest, SeekFindsFirstGreaterOrEqual) {
   Arena arena;
   IntSkipList list(IntComparator(), &arena);
   for (Key k = 10; k <= 100; k += 10) {
-    list.Insert(k);
+    ASSERT_TRUE(list.Insert(k));
   }
   IntSkipList::Iterator iter(&list);
   iter.Seek(0);
@@ -157,7 +158,7 @@ TEST(SkipListTest, BackwardIteration) {
   for (int i = 0; i < 5000; ++i) {
     const Key k = rnd.Uniform(100000);
     if (model.insert(k).second) {
-      list.Insert(k);
+      ASSERT_TRUE(list.Insert(k));
     }
   }
   IntSkipList::Iterator iter(&list);
@@ -195,26 +196,43 @@ TEST(SkipListTest, MaxHeightGrowsLogarithmically) {
   Arena arena;
   IntSkipList list(IntComparator(), &arena);
   for (Key k = 0; k < 50000; ++k) {
-    list.Insert(k);
+    ASSERT_TRUE(list.Insert(k));
   }
   // log_4(50000) ~ 7.8; the height must be in a sane range.
   EXPECT_GE(list.CurrentMaxHeight(), 5);
   EXPECT_LE(list.CurrentMaxHeight(), kSkipListMaxHeight);
 }
 
+TEST(SkipListTest, DuplicateKeyIsRejected) {
+  Arena arena;
+  IntSkipList list(IntComparator(), &arena);
+  ASSERT_TRUE(list.Insert(7));
+  EXPECT_FALSE(list.Insert(7));
+  EXPECT_EQ(list.Size(), 1u);
+  IntSkipList::Iterator iter(&list);
+  iter.SeekToFirst();
+  ASSERT_TRUE(iter.Valid());
+  iter.Next();
+  EXPECT_FALSE(iter.Valid());
+}
+
 // One writer inserting while several readers iterate: readers must always
-// see a strictly increasing sequence and never crash (design doc, 2.3).
+// see a strictly increasing sequence and never crash (design doc, 2.3). A
+// start barrier makes the readers and the writer really overlap.
 TEST(SkipListTest, ConcurrentReadersWithSingleWriter) {
   constexpr Key kKeys = 20000;
+  constexpr int kReaders = 4;
   Arena arena;
   IntSkipList list(IntComparator(), &arena);
   std::atomic<bool> done{false};
   std::atomic<uint64_t> scans{0};
   std::atomic<bool> order_violation{false};
+  std::latch start(kReaders + 1);
 
   std::vector<std::thread> readers;
-  for (int r = 0; r < 4; ++r) {
+  for (int r = 0; r < kReaders; ++r) {
     readers.emplace_back([&] {
+      start.arrive_and_wait();
       while (!done.load(std::memory_order_acquire)) {
         IntSkipList::Iterator iter(&list);
         Key prev = 0;
@@ -233,12 +251,15 @@ TEST(SkipListTest, ConcurrentReadersWithSingleWriter) {
 
   Random rnd(99);
   std::set<Key> inserted;
+  bool insert_failed = false;
+  start.arrive_and_wait();
   while (inserted.size() < kKeys) {
     const Key k = rnd.Uniform(kKeys * 10);
-    if (inserted.insert(k).second) {
-      list.Insert(k);
+    if (inserted.insert(k).second && !list.Insert(k)) {
+      insert_failed = true;
     }
   }
+  EXPECT_FALSE(insert_failed);
   done.store(true, std::memory_order_release);
   for (auto& t : readers) {
     t.join();

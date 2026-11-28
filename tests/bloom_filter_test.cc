@@ -7,6 +7,7 @@
 #include "filter/bloom_filter.h"
 #include "test_util.h"
 #include "util/coding.h"
+#include "util/hash.h"
 
 namespace lsm {
 namespace {
@@ -17,6 +18,12 @@ std::string IntKey(uint32_t i) {
   return s;
 }
 
+BloomFilterPolicy Policy(int bits_per_key) {
+  auto policy = BloomFilterPolicy::Create(bits_per_key);
+  EXPECT_TRUE(policy.has_value());
+  return *policy;
+}
+
 std::string BuildFilter(const BloomFilterPolicy& policy,
                         const std::vector<std::string>& keys) {
   std::vector<std::string_view> views(keys.begin(), keys.end());
@@ -25,29 +32,77 @@ std::string BuildFilter(const BloomFilterPolicy& policy,
   return filter;
 }
 
+// The filter format of design doc 4.2.1, computed independently of the
+// filter code: probe i of key x sets bit (h1 + i*h2) mod m, where h1, h2
+// are the halves of MurmurHash3_x64_128(x, 0xbc9f1d34); the k byte follows.
+std::string ExpectedFilterBytes(const std::vector<std::string>& keys,
+                                int bits_per_key, int k) {
+  size_t m = std::max<size_t>(keys.size() * bits_per_key, 64);
+  m = (m + 7) / 8 * 8;
+  std::string bytes(m / 8, '\0');
+  for (const auto& key : keys) {
+    const Hash128 h = MurmurHash3_x64_128(key, 0xbc9f1d34u);
+    for (uint64_t i = 0; i < static_cast<uint64_t>(k); ++i) {
+      const uint64_t bit = (h.h1 + i * h.h2) % m;
+      bytes[bit / 8] = static_cast<char>(bytes[bit / 8] | (1 << (bit % 8)));
+    }
+  }
+  bytes.push_back(static_cast<char>(k));
+  return bytes;
+}
+
 TEST(BloomFilterTest, ParametersFollowTheFormulas) {
   // m/n = -ln(0.01) / ln(2)^2 ~ 9.59 -> 10 bits per key.
   EXPECT_NEAR(BloomFilterPolicy::OptimalBitsPerKey(0.01), 9.585, 0.01);
   // k = 10 * ln 2 ~ 6.93 -> 7 probes.
   EXPECT_EQ(BloomFilterPolicy::OptimalNumProbes(10), 7);
-  EXPECT_EQ(BloomFilterPolicy(10).num_probes(), 7);
+  EXPECT_EQ(Policy(10).num_probes(), 7);
   EXPECT_EQ(BloomFilterPolicy::OptimalNumProbes(1), 1);
   EXPECT_EQ(BloomFilterPolicy::OptimalNumProbes(1000), BloomFilterPolicy::kMaxProbes);
   EXPECT_LT(BloomFilterPolicy::ExpectedFalsePositiveRate(10, 7), 0.01);
 }
 
+TEST(BloomFilterTest, PolicyNeedsAtLeastOneBitPerKey) {
+  EXPECT_FALSE(BloomFilterPolicy::Create(0).has_value());
+  EXPECT_FALSE(BloomFilterPolicy::Create(-4).has_value());
+  EXPECT_TRUE(BloomFilterPolicy::Create(1).has_value());
+}
+
+// M-02 / R27: the bit pattern is part of the file format.
+TEST(BloomFilterTest, FilterBitsKnownAnswer) {
+  const std::vector<std::string> keys = {"alpha", "beta", "gamma", "delta",
+                                         "epsilon", "", "zeta-long-key-123"};
+  for (int bits_per_key : {4, 10, 13}) {
+    const BloomFilterPolicy policy = Policy(bits_per_key);
+    EXPECT_EQ(BuildFilter(policy, keys),
+              ExpectedFilterBytes(keys, bits_per_key, policy.num_probes()))
+        << "bits_per_key " << bits_per_key;
+  }
+}
+
+TEST(BloomFilterTest, CreateFilterAppendsToNonEmptyBuffer) {
+  const BloomFilterPolicy policy = Policy(10);
+  const std::vector<std::string> keys = {"a", "b"};
+  const std::vector<std::string_view> views(keys.begin(), keys.end());
+  std::string buffer = "head";
+  policy.CreateFilter(views, &buffer);
+  EXPECT_EQ(buffer, "head" + BuildFilter(policy, keys));
+}
+
 TEST(BloomFilterTest, EmptyFilterMatchesNothing) {
-  BloomFilterPolicy policy(10);
-  const std::string filter = BuildFilter(policy, {});
+  const std::string filter = BuildFilter(Policy(10), {});
   EXPECT_EQ(filter.size(), BloomFilterPolicy::kMinBits / 8 + 1);
   EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("hello", filter));
   EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("", filter));
-  EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("x", ""));  // no filter bits
 }
 
-TEST(BloomFilterTest, SmallFilter) {
-  BloomFilterPolicy policy(10);
-  const std::string filter = BuildFilter(policy, {"hello", "world"});
+TEST(BloomFilterTest, FilterWithoutBitsMatchesNothing) {
+  EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("x", ""));
+  EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("x", std::string(1, '\x07')));
+}
+
+TEST(BloomFilterTest, SmallFilterAcceptsItsKeysOnly) {
+  const std::string filter = BuildFilter(Policy(10), {"hello", "world"});
   EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("hello", filter));
   EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("world", filter));
   EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("x", filter));
@@ -57,7 +112,7 @@ TEST(BloomFilterTest, SmallFilter) {
 // U-02: 0% false negatives and an empirical false positive rate <= 1.2% at
 // 10 bits/key, for a range of filter sizes.
 TEST(BloomFilterTest, NoFalseNegativesAndLowFalsePositiveRate) {
-  BloomFilterPolicy policy(10);
+  const BloomFilterPolicy policy = Policy(10);
   for (uint32_t n : {1u, 10u, 100u, 1000u, 10000u, 100000u}) {
     std::vector<std::string> keys;
     keys.reserve(n);
@@ -92,8 +147,7 @@ TEST(BloomFilterTest, FewerBitsPerKeyMeansMoreFalsePositives) {
     keys.push_back("key" + std::to_string(i));
   }
   auto fp_rate = [&](int bits) {
-    BloomFilterPolicy policy(bits);
-    const std::string filter = BuildFilter(policy, keys);
+    const std::string filter = BuildFilter(Policy(bits), keys);
     int fp = 0;
     for (uint32_t i = 0; i < 20000; ++i) {
       fp += BloomFilterPolicy::KeyMayMatch("absent" + std::to_string(i), filter);
@@ -109,26 +163,51 @@ TEST(BloomFilterTest, FewerBitsPerKeyMeansMoreFalsePositives) {
 }
 
 TEST(BloomFilterTest, UnknownProbeCountIsTreatedAsMatch) {
-  BloomFilterPolicy policy(10);
-  std::string filter = BuildFilter(policy, {"a"});
+  std::string filter = BuildFilter(Policy(10), {"a"});
   filter.back() = static_cast<char>(BloomFilterPolicy::kMaxProbes + 1);
+  EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("anything", filter));
+  filter.back() = 0;
   EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("anything", filter));
 }
 
-TEST(BloomFilterTest, FilterBlockBuilderDeduplicatesConsecutiveKeys) {
-  BloomFilterPolicy policy(10);
-  FilterBlockBuilder builder(&policy);
+TEST(FilterBlockBuilderTest, ConsecutiveDuplicatesAreAddedOnce) {
+  FilterBlockBuilder builder(Policy(10));
   builder.AddKey("a");
   builder.AddKey("a");
   builder.AddKey("b");
   builder.AddKey("b");
   builder.AddKey("c");
   EXPECT_EQ(builder.num_keys(), 3u);
+}
+
+// Sabotage 06: "b" is a suffix of the previous key "ab", not a duplicate.
+TEST(FilterBlockBuilderTest, KeyThatIsSuffixOfPreviousKeyIsAdded) {
+  FilterBlockBuilder builder(Policy(10));
+  builder.AddKey("ab");
+  builder.AddKey("b");
+  EXPECT_EQ(builder.num_keys(), 2u);
   const std::string filter = builder.Finish();
-  EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("a", filter));
+  EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("ab", filter));
   EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("b", filter));
-  EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("c", filter));
-  EXPECT_EQ(builder.num_keys(), 0u);  // reset after Finish
+}
+
+TEST(FilterBlockBuilderTest, PrefixesAndEmptyKeyAreAdded) {
+  FilterBlockBuilder builder(Policy(10));
+  const std::vector<std::string> keys = test::SmallAlphabetKeys(3);
+  for (const auto& k : keys) {
+    builder.AddKey(k);
+  }
+  EXPECT_EQ(builder.num_keys(), keys.size());
+  const std::string filter = builder.Finish();
+  EXPECT_EQ(filter, BuildFilter(Policy(10), keys));
+}
+
+TEST(FilterBlockBuilderTest, FinishResetsTheBuilder) {
+  FilterBlockBuilder builder(Policy(10));
+  builder.AddKey("a");
+  (void)builder.Finish();
+  EXPECT_EQ(builder.num_keys(), 0u);
+  EXPECT_EQ(builder.Finish(), BuildFilter(Policy(10), {}));
 }
 
 }  // namespace
