@@ -1,31 +1,36 @@
-// Shared test helpers: random data, and a fault-injecting Env wrapper
-// (design doc, level L5: Mock VFS).
+// Shared test helpers: status assertions, random data, and key generators
+// named after the shape of data they produce (so a test shows what it
+// covers). The fault-injecting file systems are in fault_env.h.
 #pragma once
 
-#include <atomic>
-#include <memory>
+#include <algorithm>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+#include "lsm/comparator.h"
 #include "lsm/env.h"
+#include "lsm/iterator.h"
 #include "lsm/status.h"
 #include "util/random.h"
 
 namespace lsm::test {
 
-#define ASSERT_OK(expr)                                  \
-  do {                                                   \
-    const ::lsm::Status _s = (expr);                     \
-    ASSERT_TRUE(_s.ok()) << _s.to_string();              \
-  } while (0)
+inline ::testing::AssertionResult StatusIsOk(const char* expr_text,
+                                             const Status& s) {
+  if (s.ok()) {
+    return ::testing::AssertionSuccess();
+  }
+  return ::testing::AssertionFailure() << expr_text << " returned "
+                                       << s.to_string();
+}
 
-#define EXPECT_OK(expr)                                  \
-  do {                                                   \
-    const ::lsm::Status _s = (expr);                     \
-    EXPECT_TRUE(_s.ok()) << _s.to_string();              \
-  } while (0)
+// Status assertions; more context can be streamed: ASSERT_OK(s) << "k=" << k.
+#define ASSERT_OK(expr) ASSERT_PRED_FORMAT1(::lsm::test::StatusIsOk, expr)
+#define EXPECT_OK(expr) EXPECT_PRED_FORMAT1(::lsm::test::StatusIsOk, expr)
 
 inline std::string RandomString(Random* rnd, size_t len) {
   std::string s(len, '\0');
@@ -52,160 +57,81 @@ inline std::string NumberKey(uint64_t n, int width = 8) {
   return "key" + s;
 }
 
-// Wraps another Env and injects failures:
-//  * a write budget: once exhausted, Append writes the bytes that still fit
-//    and fails with an ENOSPC-like IOError (disk full);
-//  * failing Sync calls;
-// and counts operations so tests can observe I/O behaviour.
-class FaultInjectionEnv final : public Env {
- public:
-  explicit FaultInjectionEnv(Env* target) : target_(target) {}
+// Sorted, distinct keys that share a long common prefix with their
+// neighbours (exercises prefix compression with prefixes of many bytes).
+inline std::vector<std::string> KeysWithLongSharedPrefixes(int n) {
+  std::vector<std::string> keys;
+  for (int i = 0; i < n; ++i) {
+    keys.push_back("common/prefix/for/all/keys/" + NumberKey(i, 6));
+  }
+  return keys;
+}
 
-  // -1 = unlimited.
-  void SetWriteBudget(int64_t bytes) { write_budget_.store(bytes); }
-  void SetFailSync(bool fail) { fail_sync_.store(fail); }
-  // Only files whose name ends with this suffix are affected ("" = all).
-  void SetFaultSuffix(std::string suffix) { fault_suffix_ = std::move(suffix); }
-
-  uint64_t sync_calls() const { return sync_calls_.load(); }
-  uint64_t random_reads() const { return random_reads_.load(); }
-  void ResetCounters() {
-    sync_calls_ = 0;
-    random_reads_ = 0;
-  }
-
-  Status NewSequentialFile(const std::string& f,
-                           std::unique_ptr<SequentialFile>* r) override {
-    return target_->NewSequentialFile(f, r);
-  }
-  Status NewRandomAccessFile(const std::string& f,
-                             std::unique_ptr<RandomAccessFile>* r) override;
-  Status NewWritableFile(const std::string& f,
-                         std::unique_ptr<WritableFile>* r) override;
-  Status NewAppendableFile(const std::string& f,
-                           std::unique_ptr<WritableFile>* r) override;
-  bool FileExists(const std::string& f) override {
-    return target_->FileExists(f);
-  }
-  Status GetChildren(const std::string& d,
-                     std::vector<std::string>* r) override {
-    return target_->GetChildren(d, r);
-  }
-  Status RemoveFile(const std::string& f) override {
-    return target_->RemoveFile(f);
-  }
-  Status CreateDir(const std::string& d) override {
-    return target_->CreateDir(d);
-  }
-  Status GetFileSize(const std::string& f, uint64_t* s) override {
-    return target_->GetFileSize(f, s);
-  }
-  Status RenameFile(const std::string& s, const std::string& t) override {
-    return target_->RenameFile(s, t);
-  }
-
- private:
-  friend class FaultyWritableFile;
-  friend class CountingRandomAccessFile;
-
-  bool Affects(const std::string& fname) const {
-    return fault_suffix_.empty() ||
-           (fname.size() >= fault_suffix_.size() &&
-            fname.compare(fname.size() - fault_suffix_.size(),
-                          fault_suffix_.size(), fault_suffix_) == 0);
-  }
-  Status WrapWritable(const std::string& fname, Status s,
-                      std::unique_ptr<WritableFile>* r);
-
-  Env* target_;
-  std::atomic<int64_t> write_budget_{-1};
-  std::atomic<bool> fail_sync_{false};
-  std::string fault_suffix_;
-  std::atomic<uint64_t> sync_calls_{0};
-  std::atomic<uint64_t> random_reads_{0};
-};
-
-class FaultyWritableFile final : public WritableFile {
- public:
-  FaultyWritableFile(FaultInjectionEnv* env, std::unique_ptr<WritableFile> base,
-                     bool affected)
-      : env_(env), base_(std::move(base)), affected_(affected) {}
-
-  Status Append(std::string_view data) override {
-    if (affected_) {
-      const int64_t budget = env_->write_budget_.load();
-      if (budget >= 0 && static_cast<int64_t>(data.size()) > budget) {
-        // Partial write, then "No space left on device".
-        base_->Append(data.substr(0, static_cast<size_t>(budget)));
-        env_->write_budget_.store(0);
-        return Status::IOError("No space left on device (ENOSPC)");
-      }
-      if (budget >= 0) {
-        env_->write_budget_.fetch_sub(static_cast<int64_t>(data.size()));
-      }
+// Every string over {a, b} of length 0..max_len, sorted: many keys are
+// prefixes and suffixes of each other (e.g. "ab" then "b").
+inline std::vector<std::string> SmallAlphabetKeys(int max_len) {
+  std::vector<std::string> keys = {""};
+  std::vector<std::string> layer = {""};
+  for (int len = 1; len <= max_len; ++len) {
+    std::vector<std::string> next;
+    for (const auto& k : layer) {
+      next.push_back(k + "a");
+      next.push_back(k + "b");
     }
-    return base_->Append(data);
+    keys.insert(keys.end(), next.begin(), next.end());
+    layer = std::move(next);
   }
-  Status Flush() override { return base_->Flush(); }
-  Status Sync() override {
-    env_->sync_calls_.fetch_add(1);
-    if (affected_ && env_->fail_sync_.load()) {
-      return Status::IOError("injected fsync failure (EIO)");
-    }
-    return base_->Sync();
-  }
-  Status Close() override { return base_->Close(); }
+  std::sort(keys.begin(), keys.end());
+  return keys;
+}
 
- private:
-  FaultInjectionEnv* env_;
-  std::unique_ptr<WritableFile> base_;
-  bool affected_;
-};
+// Lengths around the one-byte varint boundary, and one long entry: the
+// decoders have a fast path for lengths below 128.
+inline std::vector<size_t> LengthsAroundVarintBoundary() {
+  return {0, 1, 127, 128, 200, 255, 16384};
+}
 
-class CountingRandomAccessFile final : public RandomAccessFile {
+// An iterator over a fixed list of (key, value) pairs in the given order,
+// ending with final_status once it runs past the last entry. Feeds inputs
+// the production iterators never produce (malformed keys, late errors).
+class VectorIterator final : public Iterator {
  public:
-  CountingRandomAccessFile(FaultInjectionEnv* env,
-                           std::unique_ptr<RandomAccessFile> base)
-      : env_(env), base_(std::move(base)) {}
-  Status Read(uint64_t offset, size_t n, std::string_view* result,
-              char* scratch) const override {
-    env_->random_reads_.fetch_add(1);
-    return base_->Read(offset, n, result, scratch);
+  using Entries = std::vector<std::pair<std::string, std::string>>;
+  explicit VectorIterator(Entries entries, Status final_status = Status::OK(),
+                          const Comparator* cmp = BytewiseComparator())
+      : entries_(std::move(entries)), final_status_(std::move(final_status)),
+        cmp_(cmp) {}
+
+  bool Valid() const override { return pos_ < entries_.size(); }
+  void SeekToFirst() override { pos_ = 0; }
+  void Seek(std::string_view target) override {
+    pos_ = 0;
+    while (pos_ < entries_.size() && cmp_->Compare(entries_[pos_].first, target) < 0) {
+      ++pos_;
+    }
+  }
+  void Next() override { ++pos_; }
+  std::string_view key() const override { return entries_[pos_].first; }
+  std::string_view value() const override { return entries_[pos_].second; }
+  Status status() const override {
+    return pos_ >= entries_.size() ? final_status_ : Status::OK();
   }
 
  private:
-  FaultInjectionEnv* env_;
-  std::unique_ptr<RandomAccessFile> base_;
+  Entries entries_;
+  Status final_status_;
+  const Comparator* cmp_;
+  size_t pos_ = 0;
 };
 
-inline Status FaultInjectionEnv::NewRandomAccessFile(
-    const std::string& f, std::unique_ptr<RandomAccessFile>* r) {
-  std::unique_ptr<RandomAccessFile> base;
-  Status s = target_->NewRandomAccessFile(f, &base);
-  if (s.ok()) {
-    *r = std::make_unique<CountingRandomAccessFile>(this, std::move(base));
+// Names in dir, sorted (empty if the directory cannot be listed).
+inline std::vector<std::string> ListDir(Env* env, const std::string& dir) {
+  std::vector<std::string> names;
+  if (!env->GetChildren(dir, &names).ok()) {
+    names.clear();
   }
-  return s;
-}
-
-inline Status FaultInjectionEnv::WrapWritable(const std::string& fname,
-                                              Status s,
-                                              std::unique_ptr<WritableFile>* r) {
-  if (s.ok()) {
-    *r = std::make_unique<FaultyWritableFile>(this, std::move(*r),
-                                              Affects(fname));
-  }
-  return s;
-}
-
-inline Status FaultInjectionEnv::NewWritableFile(
-    const std::string& f, std::unique_ptr<WritableFile>* r) {
-  return WrapWritable(f, target_->NewWritableFile(f, r), r);
-}
-
-inline Status FaultInjectionEnv::NewAppendableFile(
-    const std::string& f, std::unique_ptr<WritableFile>* r) {
-  return WrapWritable(f, target_->NewAppendableFile(f, r), r);
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 }  // namespace lsm::test

@@ -2,6 +2,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -12,79 +13,129 @@
 namespace lsm {
 namespace {
 
+// The three answers of a lookup, as one comparable value.
+struct Answer {
+  LookupResult result;
+  std::string value;
+  bool operator==(const Answer&) const = default;
+};
+std::ostream& operator<<(std::ostream& os, const Answer& a) {
+  switch (a.result) {
+    case LookupResult::kFound:
+      return os << "Found(" << a.value << ")";
+    case LookupResult::kDeleted:
+      return os << "Deleted";
+    case LookupResult::kNotPresent:
+      return os << "NotPresent";
+  }
+  return os;
+}
+Answer Found(std::string v) { return {LookupResult::kFound, std::move(v)}; }
+const Answer kDeleted{LookupResult::kDeleted, ""};
+const Answer kNotPresent{LookupResult::kNotPresent, ""};
+
 class MemTableTest : public ::testing::Test {
  protected:
   MemTableTest()
-      : icmp_(BytewiseComparator()), mem_(std::make_shared<MemTable>(icmp_)) {}
+      : icmp_(BytewiseComparator()), mem_(MemTable::Create(icmp_)) {}
 
-  // Returns "NOT_FOUND", "DELETED" or the value.
-  std::string Get(std::string_view key,
-                  SequenceNumber seq = kMaxSequenceNumber) {
+  Answer Get(std::string_view key, SequenceNumber seq = kMaxSequenceNumber) {
     std::string value;
-    Status s;
-    if (!mem_->Get(LookupKey(key, seq), &value, &s)) {
-      return "NOT_FOUND";
-    }
-    return s.is_not_found() ? "DELETED" : value;
+    const LookupResult r = mem_->Get(LookupKey(key, seq), &value);
+    return {r, r == LookupResult::kFound ? value : ""};
   }
 
   InternalKeyComparator icmp_;
   std::shared_ptr<MemTable> mem_;
 };
 
-TEST_F(MemTableTest, PutAndGet) {
+TEST_F(MemTableTest, PutThenGetFindsTheValue) {
   ASSERT_OK(mem_->Put(1, "apple", "red"));
   ASSERT_OK(mem_->Put(2, "banana", "yellow"));
-  EXPECT_EQ(Get("apple"), "red");
-  EXPECT_EQ(Get("banana"), "yellow");
-  EXPECT_EQ(Get("cherry"), "NOT_FOUND");
-  EXPECT_EQ(Get("appl"), "NOT_FOUND");
-  EXPECT_EQ(Get("apple1"), "NOT_FOUND");
+  EXPECT_EQ(Get("apple"), Found("red"));
+  EXPECT_EQ(Get("banana"), Found("yellow"));
   EXPECT_EQ(mem_->NumEntries(), 2u);
+}
+
+TEST_F(MemTableTest, NeighbouringKeysAreNotPresent) {
+  ASSERT_OK(mem_->Put(1, "apple", "red"));
+  EXPECT_EQ(Get("appl"), kNotPresent);
+  EXPECT_EQ(Get("apple1"), kNotPresent);
+  EXPECT_EQ(Get("cherry"), kNotPresent);
 }
 
 TEST_F(MemTableTest, EmptyKeyAndValueAreSupported) {
   ASSERT_OK(mem_->Put(1, "", "empty-key"));
   ASSERT_OK(mem_->Put(2, "k", ""));
-  EXPECT_EQ(Get(""), "empty-key");
-  EXPECT_EQ(Get("k"), "");
+  EXPECT_EQ(Get(""), Found("empty-key"));
+  EXPECT_EQ(Get("k"), Found(""));
+}
+
+// Entry lengths around the one-byte varint boundary (sabotage 20).
+TEST_F(MemTableTest, LongKeysAndValuesRoundTrip) {
+  SequenceNumber seq = 1;
+  for (size_t len : test::LengthsAroundVarintBoundary()) {
+    const std::string key = std::string(len, 'k') + "#" + std::to_string(len);
+    const std::string value(len, static_cast<char>('a' + len % 26));
+    ASSERT_OK(mem_->Put(seq++, key, value));
+    EXPECT_EQ(Get(key), Found(value)) << "length " << len;
+  }
 }
 
 TEST_F(MemTableTest, NewerVersionShadowsOlder) {
   ASSERT_OK(mem_->Put(1, "k", "v1"));
   ASSERT_OK(mem_->Put(2, "k", "v2"));
   ASSERT_OK(mem_->Put(3, "k", "v3"));
-  EXPECT_EQ(Get("k"), "v3");
+  EXPECT_EQ(Get("k"), Found("v3"));
   EXPECT_EQ(mem_->NumEntries(), 3u);  // versions are kept, not overwritten
 }
 
-TEST_F(MemTableTest, DeleteWritesTombstone) {
+TEST_F(MemTableTest, TombstoneAnswersDeletedNotNotPresent) {
   ASSERT_OK(mem_->Put(1, "k", "v1"));
   ASSERT_OK(mem_->Delete(2, "k"));
-  // The tombstone answers the lookup: older data must not be consulted.
-  EXPECT_EQ(Get("k"), "DELETED");
-  ASSERT_OK(mem_->Put(3, "k", "v3"));
-  EXPECT_EQ(Get("k"), "v3");
+  // kDeleted stops the read path; older data must not be consulted.
+  EXPECT_EQ(Get("k"), kDeleted);
+}
+
+TEST_F(MemTableTest, PutAfterDeleteIsFound) {
+  ASSERT_OK(mem_->Delete(1, "k"));
+  ASSERT_OK(mem_->Put(2, "k", "v2"));
+  EXPECT_EQ(Get("k"), Found("v2"));
 }
 
 TEST_F(MemTableTest, LookupAtOlderSequenceSeesOlderVersion) {
   ASSERT_OK(mem_->Put(10, "k", "v10"));
   ASSERT_OK(mem_->Delete(20, "k"));
   ASSERT_OK(mem_->Put(30, "k", "v30"));
-  EXPECT_EQ(Get("k", 5), "NOT_FOUND");
-  EXPECT_EQ(Get("k", 10), "v10");
-  EXPECT_EQ(Get("k", 19), "v10");
-  EXPECT_EQ(Get("k", 20), "DELETED");
-  EXPECT_EQ(Get("k", 29), "DELETED");
-  EXPECT_EQ(Get("k", 30), "v30");
+  EXPECT_EQ(Get("k", 5), kNotPresent);
+  EXPECT_EQ(Get("k", 10), Found("v10"));
+  EXPECT_EQ(Get("k", 19), Found("v10"));
+  EXPECT_EQ(Get("k", 20), kDeleted);
+  EXPECT_EQ(Get("k", 29), kDeleted);
+  EXPECT_EQ(Get("k", 30), Found("v30"));
 }
 
-TEST_F(MemTableTest, IteratorYieldsInternalKeyOrderBothWays) {
-  ASSERT_OK(mem_->Put(1, "b", "b1"));
-  ASSERT_OK(mem_->Put(2, "a", "a2"));
-  ASSERT_OK(mem_->Put(3, "b", "b3"));
-  ASSERT_OK(mem_->Delete(4, "c"));
+// A value is reused across lookups: a later lookup must overwrite it.
+TEST_F(MemTableTest, ReusedValueBufferIsOverwritten) {
+  ASSERT_OK(mem_->Put(1, "a", "long-value"));
+  ASSERT_OK(mem_->Put(2, "b", "s"));
+  std::string value;
+  ASSERT_EQ(mem_->Get(LookupKey("a", 9), &value), LookupResult::kFound);
+  ASSERT_EQ(mem_->Get(LookupKey("b", 9), &value), LookupResult::kFound);
+  EXPECT_EQ(value, "s");
+}
 
+class MemTableIteratorTest : public MemTableTest {
+ protected:
+  void SetUp() override {
+    ASSERT_OK(mem_->Put(1, "b", "b1"));
+    ASSERT_OK(mem_->Put(2, "a", "a2"));
+    ASSERT_OK(mem_->Put(3, "b", "b3"));
+    ASSERT_OK(mem_->Delete(4, "c"));
+  }
+};
+
+TEST_F(MemTableIteratorTest, ForwardYieldsInternalKeyOrder) {
   struct Expected {
     std::string user_key;
     SequenceNumber seq;
@@ -97,7 +148,6 @@ TEST_F(MemTableTest, IteratorYieldsInternalKeyOrderBothWays) {
       {"b", 1, kTypeValue, "b1"},
       {"c", 4, kTypeDeletion, ""},
   };
-
   auto iter = mem_->NewIterator();
   iter->SeekToFirst();
   for (const auto& e : expected) {
@@ -111,19 +161,27 @@ TEST_F(MemTableTest, IteratorYieldsInternalKeyOrderBothWays) {
     iter->Next();
   }
   EXPECT_FALSE(iter->Valid());
+}
 
-  iter->SeekToLast();
-  for (auto it = expected.rbegin(); it != expected.rend(); ++it) {
-    ASSERT_TRUE(iter->Valid());
-    EXPECT_EQ(ExtractUserKey(iter->key()), it->user_key);
-    iter->Prev();
+TEST_F(MemTableIteratorTest, BackwardYieldsReverseOrder) {
+  auto iter = mem_->NewIterator();
+  std::vector<std::string> values;
+  for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+    values.emplace_back(iter->value());
   }
-  EXPECT_FALSE(iter->Valid());
+  EXPECT_EQ(values, (std::vector<std::string>{"", "b1", "b3", "a2"}));
+}
 
+TEST_F(MemTableIteratorTest, SeekFindsNewestVersionOfKey) {
+  auto iter = mem_->NewIterator();
   iter->Seek(MakeInternalKey("b", kMaxSequenceNumber, kValueTypeForSeek));
   ASSERT_TRUE(iter->Valid());
   EXPECT_EQ(iter->value(), "b3");
-  iter->SeekForPrev(MakeInternalKey("bb", 0, kTypeValue));
+}
+
+TEST_F(MemTableIteratorTest, SeekForPrevFindsLastSmallerOrEqual) {
+  auto iter = mem_->NewIterator();
+  iter->SeekForPrev(MakeInternalKey("bb", 1, kTypeValue));
   ASSERT_TRUE(iter->Valid());
   EXPECT_EQ(iter->value(), "b1");
 }
@@ -139,7 +197,6 @@ TEST_F(MemTableTest, IteratorKeepsMemTableAlive) {
 
 TEST_F(MemTableTest, MemoryUsageDrivesFlushPolicy) {
   constexpr size_t kWriteBuffer = 64 * 1024;
-  const size_t initial = mem_->ApproximateMemoryUsage();
   EXPECT_FALSE(mem_->ShouldFlush(kWriteBuffer));
   SequenceNumber seq = 1;
   const std::string value(100, 'v');
@@ -148,46 +205,131 @@ TEST_F(MemTableTest, MemoryUsageDrivesFlushPolicy) {
     ++seq;
     ASSERT_LT(seq, 10000u) << "memory usage does not grow";
   }
-  EXPECT_GT(mem_->ApproximateMemoryUsage(), initial);
   // ~120 bytes per entry: the threshold is reached after a bounded number
-  // of writes.
+  // of writes, not before the buffer could hold them.
   EXPECT_GT(seq, kWriteBuffer / 200);
+  EXPECT_GE(mem_->ApproximateMemoryUsage(), kWriteBuffer);
 }
+
+// ----------------------------------------------------- argument checking
 
 TEST_F(MemTableTest, ImmutableTableRejectsWrites) {
   ASSERT_OK(mem_->Put(1, "k", "v"));
   mem_->MarkImmutable();
   EXPECT_TRUE(mem_->IsImmutable());
   EXPECT_TRUE(mem_->Put(2, "k2", "v2").is_invalid_argument());
-  EXPECT_EQ(Get("k"), "v");  // reads still work
-  EXPECT_EQ(Get("k2"), "NOT_FOUND");
+  EXPECT_EQ(Get("k"), Found("v"));  // reads still work
+  EXPECT_EQ(Get("k2"), kNotPresent);
 }
 
-// Differential check against std::map (design doc, D-01 at MemTable level).
-TEST_F(MemTableTest, RandomOperationsMatchStdMap) {
+TEST_F(MemTableTest, DuplicateEntryIsRejected) {
+  ASSERT_OK(mem_->Put(5, "k", "first"));
+  EXPECT_TRUE(mem_->Put(5, "k", "second").is_invalid_argument());
+  EXPECT_EQ(Get("k"), Found("first"));
+  EXPECT_EQ(mem_->NumEntries(), 1u);
+}
+
+TEST_F(MemTableTest, SameSequenceWithOtherTypeIsAccepted) {
+  // The tag (sequence and type) differs, so the entries differ.
+  ASSERT_OK(mem_->Put(5, "k", "v"));
+  ASSERT_OK(mem_->Delete(5, "k"));
+  EXPECT_EQ(mem_->NumEntries(), 2u);
+}
+
+TEST_F(MemTableTest, UnknownTypeIsRejected) {
+  EXPECT_TRUE(
+      mem_->Add(1, static_cast<ValueType>(7), "k", "v").is_invalid_argument());
+  EXPECT_TRUE(mem_->Empty());
+}
+
+TEST_F(MemTableTest, DeletionWithValueIsRejected) {
+  EXPECT_TRUE(mem_->Add(1, kTypeDeletion, "k", "v").is_invalid_argument());
+}
+
+TEST_F(MemTableTest, SequenceZeroIsRejected) {
+  EXPECT_TRUE(mem_->Put(0, "k", "v").is_invalid_argument());
+}
+
+TEST_F(MemTableTest, LargestSequenceIsAcceptedAndReadBack) {
+  ASSERT_OK(mem_->Put(kMaxSequenceNumber, "k", "v"));
+  auto iter = mem_->NewIterator();
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ParsedInternalKey parsed;
+  ASSERT_TRUE(ParseInternalKey(iter->key(), &parsed));
+  EXPECT_EQ(parsed.sequence, kMaxSequenceNumber);
+}
+
+TEST_F(MemTableTest, SequenceAbove56BitsIsRejected) {
+  EXPECT_TRUE(mem_->Put(kMaxSequenceNumber + 1, "k", "v").is_invalid_argument());
+}
+
+TEST_F(MemTableTest, KeyAtLimitIsAcceptedAboveIsRejected) {
+  ASSERT_OK(mem_->Put(1, std::string(kMaxKeySize, 'k'), "v"));
+  EXPECT_TRUE(
+      mem_->Put(2, std::string(kMaxKeySize + 1, 'k'), "v").is_invalid_argument());
+}
+
+TEST_F(MemTableTest, OversizedValueAloneIsRejected) {
+  const std::string huge(kMaxValueSize + 1, 'v');
+  EXPECT_TRUE(mem_->Put(1, "k", huge).is_invalid_argument());
+  EXPECT_TRUE(mem_->Empty());
+}
+
+// ------------------------------------------- D-01 at MemTable level
+
+// A model of versions: for each key, its history of (sequence, value or
+// tombstone). Answers a lookup at any snapshot.
+class VersionModel {
+ public:
+  void Put(SequenceNumber s, const std::string& k, const std::string& v) {
+    history_[k].push_back({s, true, v});
+  }
+  void Delete(SequenceNumber s, const std::string& k) {
+    history_[k].push_back({s, false, ""});
+  }
+  Answer Get(const std::string& k, SequenceNumber snapshot) const {
+    auto it = history_.find(k);
+    if (it == history_.end()) {
+      return kNotPresent;
+    }
+    for (auto v = it->second.rbegin(); v != it->second.rend(); ++v) {
+      if (v->seq <= snapshot) {
+        return v->is_value ? Found(v->value) : kDeleted;
+      }
+    }
+    return kNotPresent;
+  }
+
+ private:
+  struct Version {
+    SequenceNumber seq;
+    bool is_value;
+    std::string value;
+  };
+  std::map<std::string, std::vector<Version>> history_;
+};
+
+// Every operation is followed by a lookup of its key at the newest sequence,
+// and by a lookup of a random key at a random older snapshot.
+TEST_F(MemTableTest, RandomOperationsMatchVersionModelAfterEveryOp) {
   Random rnd(2024);
-  std::map<std::string, std::string> model;
-  SequenceNumber seq = 1;
-  for (int i = 0; i < 20000; ++i) {
-    const std::string key = "k" + std::to_string(rnd.Uniform(500));
+  VersionModel model;
+  for (SequenceNumber seq = 1; seq <= 20000; ++seq) {
+    const std::string key = "k" + std::to_string(rnd.Uniform(300));
     if (rnd.OneIn(4)) {
-      ASSERT_OK(mem_->Delete(seq++, key));
-      model.erase(key);
+      ASSERT_OK(mem_->Delete(seq, key));
+      model.Delete(seq, key);
     } else {
       const std::string value = test::RandomString(&rnd, rnd.Uniform(40));
-      ASSERT_OK(mem_->Put(seq++, key, value));
-      model[key] = value;
+      ASSERT_OK(mem_->Put(seq, key, value));
+      model.Put(seq, key, value);
     }
-  }
-  for (int k = 0; k < 500; ++k) {
-    const std::string key = "k" + std::to_string(k);
-    const auto it = model.find(key);
-    const std::string got = Get(key);
-    if (it == model.end()) {
-      EXPECT_TRUE(got == "DELETED" || got == "NOT_FOUND") << key;
-    } else {
-      EXPECT_EQ(got, it->second) << key;
-    }
+    ASSERT_EQ(Get(key, seq), model.Get(key, seq)) << key << " @" << seq;
+    const std::string probe = "k" + std::to_string(rnd.Uniform(320));
+    const SequenceNumber snapshot = rnd.Uniform(seq + 1);
+    ASSERT_EQ(Get(probe, snapshot), model.Get(probe, snapshot))
+        << probe << " @" << snapshot;
   }
 }
 
