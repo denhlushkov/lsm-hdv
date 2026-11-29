@@ -2,8 +2,12 @@
 //
 // Each entry is stored in the arena as
 //   varint32(internal_key_len) | internal_key | varint32(value_len) | value
-// and indexed by a SkipList of pointers to these records. Deletes are stored
-// as tombstone entries (kTypeDeletion) rather than removing anything.
+// and indexed by a SkipList of pointers to these records. This record
+// layout is private to memtable.cc. Deletes are stored as tombstone entries
+// (kTypeDeletion) rather than removing anything.
+//
+// A MemTable is always owned by a shared_ptr (Create() is the only way to
+// make one), so its iterators can keep it alive (design doc, section 5.2).
 #pragma once
 
 #include <atomic>
@@ -23,12 +27,16 @@ class MemTableIterator;
 
 class MemTable : public std::enable_shared_from_this<MemTable> {
  public:
-  explicit MemTable(const InternalKeyComparator& comparator);
+  static std::shared_ptr<MemTable> Create(const InternalKeyComparator& comparator);
+
   MemTable(const MemTable&) = delete;
   MemTable& operator=(const MemTable&) = delete;
 
   // Adds an entry. Requires external synchronization between writers;
-  // readers may run concurrently. Fails once the table is immutable.
+  // readers may run concurrently. Returns InvalidArgument once the table is
+  // immutable, for an unknown type, a sequence number outside
+  // 1..kMaxSequenceNumber, a key or value above the engine-wide limits, or
+  // an entry with the same user key, sequence and type as an existing one.
   Status Add(SequenceNumber seq, ValueType type, std::string_view key,
              std::string_view value);
   Status Put(SequenceNumber seq, std::string_view key, std::string_view value) {
@@ -39,13 +47,11 @@ class MemTable : public std::enable_shared_from_this<MemTable> {
   }
 
   // Looks up the newest entry for key.user_key() with sequence <= the lookup
-  // sequence. Returns true if such an entry exists; then *s is OK and *value
-  // holds the value, or *s is NotFound for a tombstone. Returns false if the
-  // MemTable knows nothing about the key (older data must be consulted).
-  bool Get(const LookupKey& key, std::string* value, Status* s) const;
+  // sequence. kFound fills *value; kDeleted means a tombstone hides older
+  // data; kNotPresent means older data must be consulted.
+  LookupResult Get(const LookupKey& key, std::string* value) const;
 
-  // Iterator over internal keys. If the MemTable is owned by a shared_ptr,
-  // the iterator keeps it alive (design doc, section 5.2).
+  // Iterator over internal keys; it keeps the MemTable alive.
   std::unique_ptr<MemTableIterator> NewIterator() const;
 
   // Bytes of memory used, compared against Options::write_buffer_size.
@@ -54,10 +60,12 @@ class MemTable : public std::enable_shared_from_this<MemTable> {
     return ApproximateMemoryUsage() >= write_buffer_size;
   }
 
-  size_t NumEntries() const { return table_.Size(); }
+  size_t NumEntries() const { return index_.Size(); }
   bool Empty() const { return NumEntries() == 0; }
 
   // Freezes the table before it is flushed to an SSTable (design doc, 3.1).
+  // Must be called by the writer side, under the engine's write lock, so no
+  // Add() can run between the check in Add() and the freeze.
   void MarkImmutable() { immutable_.store(true, std::memory_order_release); }
   bool IsImmutable() const {
     return immutable_.load(std::memory_order_acquire);
@@ -70,16 +78,19 @@ class MemTable : public std::enable_shared_from_this<MemTable> {
  private:
   friend class MemTableIterator;
 
+  explicit MemTable(const InternalKeyComparator& comparator);
+
   struct KeyComparator {
     InternalKeyComparator comparator;
     explicit KeyComparator(const InternalKeyComparator& c) : comparator(c) {}
     int operator()(const char* a, const char* b) const;
   };
-  using Table = SkipList<const char*, KeyComparator>;
+  // The ordered index over the arena records.
+  using EntryIndex = SkipList<const char*, KeyComparator>;
 
   KeyComparator comparator_;
   Arena arena_;
-  Table table_;
+  EntryIndex index_;
   std::atomic<bool> immutable_{false};
 };
 
@@ -101,13 +112,11 @@ class MemTableIterator final : public Iterator {
  private:
   friend class MemTable;
   MemTableIterator(std::shared_ptr<const MemTable> owner,
-                   const MemTable::Table* table)
-      : owner_(std::move(owner)), iter_(table) {}
-
-  const char* EncodeTarget(std::string_view internal_key);
+                   const MemTable::EntryIndex* index)
+      : owner_(std::move(owner)), iter_(index) {}
 
   std::shared_ptr<const MemTable> owner_;
-  MemTable::Table::Iterator iter_;
+  MemTable::EntryIndex::Iterator iter_;
   std::string tmp_;  // scratch space for encoding seek targets
 };
 

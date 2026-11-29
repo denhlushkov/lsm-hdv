@@ -1,6 +1,7 @@
 #include "wal/log_reader.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include "util/coding.h"
 #include "util/crc32.h"
@@ -8,18 +9,25 @@
 namespace lsm::wal {
 
 namespace {
+
 constexpr size_t kReadChunk = 32 * 1024;
+
+bool AllZero(std::string_view s) {
+  return std::all_of(s.begin(), s.end(), [](char c) { return c == 0; });
+}
+
 }  // namespace
 
-Reader::Reader(SequentialFile* file, size_t max_record_size)
+Reader::Reader(SequentialFile* file, EntryLimits limits)
     : file_(file),
-      max_record_size_(max_record_size),
+      limits_(limits),
       scratch_(std::make_unique<char[]>(kReadChunk)) {}
 
 Status Reader::ReadUpTo(size_t n, std::string* out) {
   out->clear();
-  // Read in bounded chunks so that a corrupted length that slipped past the
-  // sanity check never causes one huge allocation before EOF is noticed.
+  // Read in bounded chunks. Lengths are verified by the header CRC before
+  // they get here, but a chunked read still never allocates more than the
+  // file holds.
   while (out->size() < n) {
     const size_t want = std::min(kReadChunk, n - out->size());
     std::string_view fragment;
@@ -35,75 +43,148 @@ Status Reader::ReadUpTo(size_t n, std::string* out) {
   return Status::OK();
 }
 
-void Reader::ReportCorruption(const char* reason) {
+bool Reader::StopClean() {
+  end_ = LogEnd::kClean;
+  return false;
+}
+
+bool Reader::StopTorn() {
+  end_ = LogEnd::kTornTail;
+  return false;
+}
+
+bool Reader::StopCorrupt(const char* reason) {
+  end_ = LogEnd::kCorruption;
   status_ = Status::Corruption(std::string(reason) + " at WAL offset " +
                                std::to_string(valid_bytes_));
+  return false;
+}
+
+bool Reader::StopError(const Status& s, LogEnd end) {
+  end_ = end;
+  status_ = s;
+  return false;
+}
+
+bool Reader::RestIsZero(bool* io_failed) {
+  *io_failed = false;
+  std::string chunk;
+  while (true) {
+    Status s = ReadUpTo(kReadChunk, &chunk);
+    if (!s.ok()) {
+      StopError(s, LogEnd::kIOError);
+      *io_failed = true;
+      return false;
+    }
+    if (!AllZero(chunk)) {
+      return false;
+    }
+    if (chunk.size() < kReadChunk) {
+      return true;
+    }
+  }
+}
+
+bool Reader::ReadFileHeader() {
+  file_header_read_ = true;
+  Status s = ReadUpTo(kFileHeaderSize, &header_);
+  if (!s.ok()) {
+    return StopError(s, LogEnd::kIOError);
+  }
+  if (header_.empty()) {
+    return StopClean();  // an empty log: created, nothing written yet
+  }
+  if (header_.size() < kFileHeaderSize) {
+    return StopTorn();  // crash during the first write
+  }
+  if (std::memcmp(header_.data(), kFileMagic, sizeof(kFileMagic)) != 0) {
+    return StopCorrupt("not a WAL file (bad magic)");
+  }
+  const uint32_t version = DecodeFixed32(header_.data() + sizeof(kFileMagic));
+  if (version != kFormatVersion) {
+    return StopError(Status::NotSupported("WAL format version " +
+                                          std::to_string(version)),
+                     LogEnd::kNotSupported);
+  }
+  valid_bytes_ = kFileHeaderSize;
+  return true;
 }
 
 bool Reader::ReadRecord(Record* record) {
-  if (eof_ || !status_.ok()) {
+  if (end_ != LogEnd::kNotReached) {
+    return false;
+  }
+  if (!file_header_read_ && !ReadFileHeader()) {
     return false;
   }
 
+  // 1. Header. A short header was cut by the end of the file.
   Status s = ReadUpTo(kHeaderSize, &header_);
   if (!s.ok()) {
-    status_ = s;
-    return false;
+    return StopError(s, LogEnd::kIOError);
   }
   if (header_.empty()) {
-    eof_ = true;  // clean end of log
-    return false;
+    return StopClean();
   }
   if (header_.size() < kHeaderSize) {
-    eof_ = true;  // crash while the header was being written
-    tail_truncated_ = true;
-    return false;
+    return StopTorn();
   }
 
-  const uint32_t expected_crc = DecodeFixed32(header_.data());
-  const auto type = static_cast<uint8_t>(header_[kChecksumSize]);
-  const uint32_t key_len = DecodeFixed32(header_.data() + kChecksumSize + 1);
-  const uint32_t value_len = DecodeFixed32(header_.data() + kChecksumSize + 5);
+  // 2. Header CRC: nothing in the header is used before it is verified.
+  const char* h = header_.data();
+  if (DecodeFixed32(h + kHeaderCrcOffset) != crc32::Value(h, kHeaderCrcOffset)) {
+    if (AllZero(header_)) {
+      // A crash can leave a zero-filled region after the last record
+      // (preallocated or not yet written blocks); a tail that is all zeros
+      // is a torn tail, whatever its length.
+      bool io_failed = false;
+      if (RestIsZero(&io_failed)) {
+        return StopTorn();
+      }
+      if (io_failed) {
+        return false;
+      }
+    }
+    return StopCorrupt("header checksum mismatch");
+  }
 
+  // 3. Type and size limits.
+  const auto type = static_cast<uint8_t>(h[kTypeOffset]);
+  const uint32_t key_len = DecodeFixed32(h + kKeyLengthOffset);
+  const uint32_t value_len = DecodeFixed32(h + kValueLengthOffset);
   if (type != static_cast<uint8_t>(RecordType::kPut) &&
       type != static_cast<uint8_t>(RecordType::kDelete)) {
-    ReportCorruption("unknown record type");
-    return false;
+    return StopCorrupt("unknown record type");
   }
   if (type == static_cast<uint8_t>(RecordType::kDelete) && value_len != 0) {
-    ReportCorruption("DELETE record with a value");
-    return false;
+    return StopCorrupt("DELETE record with a value");
   }
-  const uint64_t payload_len = uint64_t{key_len} + value_len;
-  if (payload_len > max_record_size_) {
-    ReportCorruption("record length exceeds limit");
-    return false;
+  if (key_len > limits_.max_key_size || value_len > limits_.max_value_size) {
+    return StopCorrupt("record length exceeds limit");
   }
 
-  s = ReadUpTo(static_cast<size_t>(payload_len), &payload_);
+  // 4. Payload. Its length is trusted now, so a short payload really is a
+  //    record cut short by the end of the file.
+  const size_t payload_len = size_t{key_len} + value_len;
+  s = ReadUpTo(payload_len, &payload_);
   if (!s.ok()) {
-    status_ = s;
-    return false;
+    return StopError(s, LogEnd::kIOError);
   }
   if (payload_.size() < payload_len) {
-    eof_ = true;  // crash while the payload was being written
-    tail_truncated_ = true;
-    return false;
+    return StopTorn();
   }
 
-  uint32_t actual_crc = crc32::Value(header_.data() + kChecksumSize,
-                                     kHeaderSize - kChecksumSize);
-  actual_crc = crc32::Extend(actual_crc, payload_.data(), payload_.size());
-  if (actual_crc != expected_crc) {
-    ReportCorruption("checksum mismatch");
-    return false;
+  // 5. Record CRC.
+  uint32_t actual = crc32::Value(h + kTypeOffset, kHeaderCrcOffset - kTypeOffset);
+  actual = crc32::Extend(actual, payload_.data(), payload_.size());
+  if (actual != DecodeFixed32(h + kRecordCrcOffset)) {
+    return StopCorrupt("record checksum mismatch");
   }
 
   record->type = static_cast<RecordType>(type);
   record->key.assign(payload_.data(), key_len);
   record->value.assign(payload_.data() + key_len, value_len);
   valid_bytes_ += kHeaderSize + payload_len;
-  ++records_read_;
   return true;
 }
 

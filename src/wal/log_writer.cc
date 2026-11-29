@@ -1,46 +1,70 @@
 #include "wal/log_writer.h"
 
-#include <limits>
-
 #include "util/coding.h"
 #include "util/crc32.h"
 
 namespace lsm::wal {
 
+void EncodeFileHeader(std::string* dst) {
+  dst->append(kFileMagic, sizeof(kFileMagic));
+  PutFixed32(dst, kFormatVersion);
+}
+
 void EncodeRecord(RecordType type, std::string_view key, std::string_view value,
                   std::string* dst) {
   const size_t start = dst->size();
-  dst->append(kChecksumSize, '\0');  // placeholder for the CRC
-  dst->push_back(static_cast<char>(type));
-  PutFixed32(dst, static_cast<uint32_t>(key.size()));
-  PutFixed32(dst, static_cast<uint32_t>(value.size()));
+  dst->resize(start + kHeaderSize);
+  char* header = dst->data() + start;
+  header[kTypeOffset] = static_cast<char>(type);
+  EncodeFixed32(header + kKeyLengthOffset, static_cast<uint32_t>(key.size()));
+  EncodeFixed32(header + kValueLengthOffset,
+                static_cast<uint32_t>(value.size()));
+  uint32_t record_crc =
+      crc32::Value(header + kTypeOffset, kHeaderCrcOffset - kTypeOffset);
+  record_crc = crc32::Extend(record_crc, key.data(), key.size());
+  record_crc = crc32::Extend(record_crc, value.data(), value.size());
+  EncodeFixed32(header + kRecordCrcOffset, record_crc);
+  EncodeFixed32(header + kHeaderCrcOffset,
+                crc32::Value(header, kHeaderCrcOffset));
   dst->append(key.data(), key.size());
   dst->append(value.data(), value.size());
-  const uint32_t crc = crc32::Value(dst->data() + start + kChecksumSize,
-                                    dst->size() - start - kChecksumSize);
-  EncodeFixed32(dst->data() + start, crc);
 }
 
-Writer::Writer(WritableFile* dest, bool sync_each_record)
-    : dest_(dest), sync_each_record_(sync_each_record) {}
+Writer::Writer(WritableFile* dest, bool sync_each_record, EntryLimits limits)
+    : dest_(dest), sync_each_record_(sync_each_record), limits_(limits) {}
 
 Status Writer::AddRecord(RecordType type, std::string_view key,
                          std::string_view value) {
   if (!status_.ok()) {
     return status_;
   }
-  if (type != RecordType::kPut && type != RecordType::kDelete) {
+  // No default label: -Wswitch reports a record type added later.
+  bool known_type = false;
+  switch (type) {
+    case RecordType::kPut:
+      known_type = true;
+      break;
+    case RecordType::kDelete:
+      if (!value.empty()) {
+        return Status::InvalidArgument("DELETE record must not carry a value");
+      }
+      known_type = true;
+      break;
+  }
+  if (!known_type) {
     return Status::InvalidArgument("unknown WAL record type");
   }
-  if (type == RecordType::kDelete && !value.empty()) {
-    return Status::InvalidArgument("DELETE record must not carry a value");
+  if (key.size() > limits_.max_key_size) {
+    return Status::InvalidArgument("key exceeds the size limit");
   }
-  constexpr size_t kMaxLen = std::numeric_limits<uint32_t>::max();
-  if (key.size() > kMaxLen || value.size() > kMaxLen) {
-    return Status::InvalidArgument("WAL record too large");
+  if (value.size() > limits_.max_value_size) {
+    return Status::InvalidArgument("value exceeds the size limit");
   }
 
   buffer_.clear();
+  if (bytes_written_ == 0) {
+    EncodeFileHeader(&buffer_);
+  }
   EncodeRecord(type, key, value, &buffer_);
   // One Append per record keeps torn writes confined to the last record.
   Status s = dest_->Append(buffer_);
@@ -52,7 +76,6 @@ Status Writer::AddRecord(RecordType type, std::string_view key,
     return s;
   }
   bytes_written_ += buffer_.size();
-  ++records_written_;
   return Status::OK();
 }
 

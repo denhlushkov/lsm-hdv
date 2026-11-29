@@ -99,24 +99,6 @@ const char* GetVarint64Ptr(const char* p, const char* limit, uint64_t* value) {
   return nullptr;
 }
 
-bool GetFixed32(std::string_view* input, uint32_t* value) {
-  if (input->size() < sizeof(uint32_t)) {
-    return false;
-  }
-  *value = DecodeFixed32(input->data());
-  input->remove_prefix(sizeof(uint32_t));
-  return true;
-}
-
-bool GetFixed64(std::string_view* input, uint64_t* value) {
-  if (input->size() < sizeof(uint64_t)) {
-    return false;
-  }
-  *value = DecodeFixed64(input->data());
-  input->remove_prefix(sizeof(uint64_t));
-  return true;
-}
-
 bool GetVarint32(std::string_view* input, uint32_t* value) {
   const char* p = input->data();
   const char* limit = p + input->size();

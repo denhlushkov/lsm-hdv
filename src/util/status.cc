@@ -1,5 +1,7 @@
 #include "lsm/status.h"
 
+#include <ostream>
+
 namespace lsm {
 
 std::string Status::to_string() const {
@@ -19,6 +21,9 @@ std::string Status::to_string() const {
     case StatusCode::kInvalidArgument:
       prefix = "Invalid argument";
       break;
+    case StatusCode::kNotSupported:
+      prefix = "Not supported";
+      break;
   }
   std::string result(prefix);
   if (!msg_.empty()) {
@@ -26,6 +31,32 @@ std::string Status::to_string() const {
     result.append(msg_);
   }
   return result;
+}
+
+const char* StatusCodeName(StatusCode code) {
+  switch (code) {
+    case StatusCode::kOk:
+      return "kOk";
+    case StatusCode::kNotFound:
+      return "kNotFound";
+    case StatusCode::kCorruption:
+      return "kCorruption";
+    case StatusCode::kIOError:
+      return "kIOError";
+    case StatusCode::kInvalidArgument:
+      return "kInvalidArgument";
+    case StatusCode::kNotSupported:
+      return "kNotSupported";
+  }
+  return "kUnknown";
+}
+
+std::ostream& operator<<(std::ostream& os, StatusCode code) {
+  return os << StatusCodeName(code);
+}
+
+std::ostream& operator<<(std::ostream& os, const Status& s) {
+  return os << s.to_string();
 }
 
 }  // namespace lsm

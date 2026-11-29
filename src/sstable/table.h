@@ -20,6 +20,7 @@
 #include "lsm/env.h"
 #include "lsm/iterator.h"
 #include "lsm/status.h"
+#include "sstable/table_block_cache.h"
 #include "sstable/table_options.h"
 
 namespace lsm {
@@ -35,7 +36,9 @@ struct TableReadStats {
 class Table : public std::enable_shared_from_this<Table> {
  public:
   // Opens the table stored in file (file_size bytes long). block_cache may
-  // be nullptr. Returns Corruption for anything that is not a valid table.
+  // be nullptr. Returns Corruption for anything that is not a valid table,
+  // NotSupported for another format version, and InvalidArgument if the
+  // table was written with another comparator or filter mode than options.
   static Status Open(const TableOptions& options,
                      std::unique_ptr<RandomAccessFile> file, uint64_t file_size,
                      LRUCache* block_cache, std::shared_ptr<Table>* table);
@@ -55,14 +58,16 @@ class Table : public std::enable_shared_from_this<Table> {
       const std::function<void(std::string_view, std::string_view)>& handler)
       const;
 
-  // Exact-match lookup. NotFound if the key is absent.
-  Status Get(std::string_view key, std::string* value) const;
+  // Exact-match lookup of a key. *found tells whether it is present; the
+  // status is non-OK only for an error (I/O, corruption).
+  Status Get(std::string_view key, std::string* value, bool* found) const;
 
   // False if the Bloom filter proves that no entry has this key.
   bool KeyMayMatch(std::string_view key) const;
   bool has_filter() const { return !filter_.empty(); }
 
   uint64_t file_size() const { return file_size_; }
+  const TableOptions& options() const { return options_; }
   TableReadStats GetStats() const;
 
  private:
@@ -82,8 +87,7 @@ class Table : public std::enable_shared_from_this<Table> {
   const TableOptions options_;
   const std::unique_ptr<RandomAccessFile> file_;
   const uint64_t file_size_;
-  LRUCache* const cache_;
-  const uint64_t cache_id_;
+  const TableBlockCache cache_;
   const std::shared_ptr<const Block> index_block_;
   const std::string filter_;
 

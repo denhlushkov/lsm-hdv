@@ -1,4 +1,9 @@
 // Options for building and reading a single SSTable.
+//
+// There is no default constructor: the comparator and the filter mode decide
+// how the bytes of a table are read, so every caller states them. The table
+// records both (footer flags and comparator id) and Table::Open rejects a
+// mismatch.
 #pragma once
 
 #include <cstddef>
@@ -9,26 +14,31 @@
 namespace lsm {
 
 struct TableOptions {
-  // Order of the keys stored in the table.
-  const Comparator* comparator = BytewiseComparator();
-  size_t block_size = 4 * 1024;
-  int block_restart_interval = 16;
-  // <= 0 disables the Bloom filter block.
-  int bloom_bits_per_key = 10;
-  // When the table stores internal keys (user key + 8-byte trailer) the
-  // filter is built over, and probed with, the user key part.
-  bool filter_on_user_key = false;
-  bool verify_checksums = true;
+  TableOptions(const Comparator* key_comparator, bool filter_over_user_keys)
+      : comparator(key_comparator), filter_on_user_key(filter_over_user_keys) {}
 
-  static TableOptions FromOptions(const Options& options,
-                                  const Comparator* key_comparator,
-                                  bool internal_keys) {
-    TableOptions t;
-    t.comparator = key_comparator;
+  // Order of the keys stored in the table.
+  const Comparator* comparator;
+  // When the table stores internal keys (user key + 8-byte tag) the filter
+  // is built over, and probed with, the user key part.
+  bool filter_on_user_key;
+  size_t block_size = 4 * 1024;     // target size; > 0
+  int block_restart_interval = 16;  // >= 1
+  // Bits per key; 0 means no filter block.
+  int bloom_bits_per_key = 10;
+  // Verify the CRC of data blocks (meta blocks are always verified).
+  bool verify_checksums = true;
+  // Test builds: compare every block cache hit with a fresh read of the
+  // block from the file and report Corruption on a difference.
+  bool paranoid_cache_checks = false;
+
+  // Options of the engine's tables: internal keys, filter over user keys.
+  static TableOptions ForEngine(const Options& options,
+                                const Comparator* internal_comparator) {
+    TableOptions t(internal_comparator, /*filter_over_user_keys=*/true);
     t.block_size = options.block_size;
     t.block_restart_interval = options.block_restart_interval;
     t.bloom_bits_per_key = options.bloom_bits_per_key;
-    t.filter_on_user_key = internal_keys;
     t.verify_checksums = options.verify_checksums;
     return t;
   }

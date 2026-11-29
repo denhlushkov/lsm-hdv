@@ -9,15 +9,52 @@
 
 namespace lsm {
 
-namespace {
+Status WriteFileAtomically(Env& env, const std::string& dbname,
+                           FileNumber number, const std::string& final_name,
+                           const FileWriteFn& write,
+                           const FileVerifyFn& verify) {
+  if (env.FileExists(final_name)) {
+    return Status::InvalidArgument("file already exists: " + final_name);
+  }
+  const std::string tmp_name = TempFileName(dbname, number);
+  std::unique_ptr<WritableFile> file;
+  Status s = env.NewWritableFile(tmp_name, &file);
+  if (!s.ok()) {
+    return s;
+  }
+  uint64_t size = 0;
+  s = write(file.get(), &size);
+  if (s.ok()) {
+    s = file->Sync();
+  }
+  if (s.ok()) {
+    s = file->Close();
+  }
+  file.reset();
+  if (s.ok()) {
+    s = verify(tmp_name, size);
+  }
+  if (!s.ok()) {
+    env.RemoveFile(tmp_name).IgnoreError();  // best effort; s is the error
+    return s;
+  }
+  s = env.RenameFile(tmp_name, final_name);
+  if (s.ok()) {
+    s = env.SyncDir(dbname);
+  }
+  if (!s.ok()) {
+    // The rename may or may not have happened; remove both names.
+    env.RemoveFile(tmp_name).IgnoreError();
+    env.RemoveFile(final_name).IgnoreError();
+  }
+  return s;
+}
 
-// Re-opens a freshly written table and checks that it is readable and holds
-// the expected number of entries.
-Status VerifyTable(Env* env, const std::string& fname,
-                   const TableOptions& table_options, uint64_t file_size,
-                   uint64_t expected_entries) {
+Status VerifyTableFile(Env& env, const std::string& fname,
+                       const TableOptions& table_options, uint64_t file_size,
+                       const FileMetaData& expected) {
   std::unique_ptr<RandomAccessFile> file;
-  Status s = env->NewRandomAccessFile(fname, &file);
+  Status s = env.NewRandomAccessFile(fname, &file);
   if (!s.ok()) {
     return s;
   }
@@ -27,100 +64,91 @@ Status VerifyTable(Env* env, const std::string& fname,
     return s;
   }
   uint64_t count = 0;
+  std::string first;
+  std::string last;
   auto it = table->NewIterator();
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    const std::string_view key = it->key();
+    if (count == 0) {
+      first.assign(key.data(), key.size());
+    }
+    last.assign(key.data(), key.size());
+    if (!table->KeyMayMatch(key)) {
+      return Status::Corruption("filter rejects a key stored in the table");
+    }
     ++count;
   }
   if (!it->status().ok()) {
     return it->status();
   }
-  if (count != expected_entries) {
-    return Status::Corruption("flushed table has wrong number of entries");
+  if (count != expected.num_entries) {
+    return Status::Corruption("table has wrong number of entries");
+  }
+  if (count > 0 && (first != expected.smallest || last != expected.largest)) {
+    return Status::Corruption("table key range differs from its metadata");
   }
   return Status::OK();
 }
 
-}  // namespace
-
-Status BuildTable(const std::string& dbname, Env* env, const Options& options,
-                  const InternalKeyComparator& icmp, Iterator* iter,
-                  uint64_t number, FileMetaData* meta) {
-  *meta = FileMetaData();
-  meta->number = number;
-
+Status BuildTable(Env& env, const std::string& dbname,
+                  const TableOptions& table_options, Iterator* iter,
+                  FileNumber number, std::optional<FileMetaData>* meta) {
+  meta->reset();
   iter->SeekToFirst();
   if (!iter->Valid()) {
     return iter->status();  // nothing to write
   }
 
-  const std::string tmp_name = TempFileName(dbname, number);
-  const std::string final_name = TableFileName(dbname, number);
-  const TableOptions table_options =
-      TableOptions::FromOptions(options, &icmp, /*internal_keys=*/true);
-
-  std::unique_ptr<WritableFile> file;
-  Status s = env->NewWritableFile(tmp_name, &file);
-  if (!s.ok()) {
-    return s;
-  }
-
-  TableBuilder builder(table_options, file.get());
-  meta->smallest.assign(iter->key().data(), iter->key().size());
-  for (; iter->Valid(); iter->Next()) {
-    const std::string_view key = iter->key();
-    ParsedInternalKey parsed;
-    if (!ParseInternalKey(key, &parsed)) {
-      s = Status::Corruption("flush input contains a malformed internal key");
-      break;
+  FileMetaData result;
+  result.number = number;
+  auto write = [&](WritableFile* file, uint64_t* size) -> Status {
+    TableBuilder builder(table_options, file);
+    Status s;
+    result.smallest.assign(iter->key().data(), iter->key().size());
+    for (; iter->Valid(); iter->Next()) {
+      const std::string_view key = iter->key();
+      ParsedInternalKey parsed;
+      if (!ParseInternalKey(key, &parsed)) {
+        s = Status::Corruption("table input contains a malformed internal key");
+        break;
+      }
+      builder.Add(key, iter->value());
+      if (!builder.status().ok()) {
+        break;
+      }
+      result.largest.assign(key.data(), key.size());
     }
-    builder.Add(key, iter->value());
-    if (!builder.status().ok()) {
-      break;
+    if (s.ok()) {
+      s = iter->status();
     }
-    meta->largest.assign(key.data(), key.size());
-  }
-  if (s.ok()) {
-    s = iter->status();
-  }
-
-  if (s.ok()) {
+    if (!s.ok()) {
+      builder.Abandon();
+      return s;
+    }
     s = builder.Finish();
-  } else {
-    builder.Abandon();
-  }
+    result.num_entries = builder.NumEntries();
+    result.file_size = builder.FileSize();
+    *size = result.file_size;
+    return s;
+  };
+  auto verify = [&](const std::string& fname, uint64_t size) {
+    return VerifyTableFile(env, fname, table_options, size, result);
+  };
+  Status s = WriteFileAtomically(env, dbname, number,
+                                 TableFileName(dbname, number), write, verify);
   if (s.ok()) {
-    s = file->Sync();
-  }
-  if (s.ok()) {
-    s = file->Close();
-  }
-  file.reset();
-
-  if (s.ok()) {
-    meta->num_entries = builder.NumEntries();
-    meta->file_size = builder.FileSize();
-    s = VerifyTable(env, tmp_name, table_options, meta->file_size,
-                    meta->num_entries);
-  }
-  if (s.ok()) {
-    s = env->RenameFile(tmp_name, final_name);
-  }
-
-  if (!s.ok()) {
-    env->RemoveFile(tmp_name);  // best effort; the error is what matters
-    const uint64_t keep_number = meta->number;
-    *meta = FileMetaData();
-    meta->number = keep_number;
+    *meta = std::move(result);
   }
   return s;
 }
 
-Status FlushMemTable(const std::string& dbname, Env* env,
+Status FlushMemTable(Env& env, const std::string& dbname,
                      const Options& options, const MemTable& mem,
-                     uint64_t number, FileMetaData* meta) {
+                     FileNumber number, std::optional<FileMetaData>* meta) {
   auto iter = mem.NewIterator();
-  return BuildTable(dbname, env, options, mem.internal_comparator(), iter.get(),
-                    number, meta);
+  return BuildTable(env, dbname,
+                    TableOptions::ForEngine(options, &mem.internal_comparator()),
+                    iter.get(), number, meta);
 }
 
 }  // namespace lsm

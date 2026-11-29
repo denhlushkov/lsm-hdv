@@ -7,55 +7,93 @@ namespace lsm {
 
 namespace {
 
-std::string MakeFileName(const std::string& dbname, uint64_t number,
+constexpr std::string_view kManifestPrefix = "MANIFEST-";
+
+std::string MakeFileName(const std::string& dbname, FileNumber number,
                          const char* suffix) {
   char buf[64];
   std::snprintf(buf, sizeof(buf), "/%06llu.%s",
-                static_cast<unsigned long long>(number), suffix);
+                static_cast<unsigned long long>(number.value), suffix);
   return dbname + buf;
+}
+
+// Parses a non-empty decimal number; false on overflow or other text.
+bool ParseNumber(std::string_view digits, uint64_t* value) {
+  if (digits.empty()) {
+    return false;
+  }
+  uint64_t v = 0;
+  for (char c : digits) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    const auto d = static_cast<uint64_t>(c - '0');
+    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) {
+      return false;
+    }
+    v = v * 10 + d;
+  }
+  *value = v;
+  return true;
 }
 
 }  // namespace
 
-std::string WalFileName(const std::string& dbname, uint64_t number) {
+std::string WalFileName(const std::string& dbname, FileNumber number) {
   return MakeFileName(dbname, number, "log");
 }
 
-std::string TableFileName(const std::string& dbname, uint64_t number) {
+std::string TableFileName(const std::string& dbname, FileNumber number) {
   return MakeFileName(dbname, number, "sst");
 }
 
-std::string TempFileName(const std::string& dbname, uint64_t number) {
+std::string TempFileName(const std::string& dbname, FileNumber number) {
   return MakeFileName(dbname, number, "tmp");
 }
 
-bool ParseFileName(std::string_view filename, uint64_t* number,
+std::string ManifestFileName(const std::string& dbname, FileNumber number) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "/MANIFEST-%06llu",
+                static_cast<unsigned long long>(number.value));
+  return dbname + buf;
+}
+
+std::string CurrentFileName(const std::string& dbname) {
+  return dbname + "/CURRENT";
+}
+
+std::string LockFileName(const std::string& dbname) { return dbname + "/LOCK"; }
+
+bool ParseFileName(std::string_view filename, FileNumber* number,
                    FileType* type) {
   uint64_t value = 0;
-  size_t digits = 0;
-  while (digits < filename.size() && filename[digits] >= '0' &&
-         filename[digits] <= '9') {
-    const uint64_t d = static_cast<uint64_t>(filename[digits] - '0');
-    if (value > (std::numeric_limits<uint64_t>::max() - d) / 10) {
-      return false;  // overflow
+  if (filename == "CURRENT") {
+    *type = FileType::kCurrentFile;
+  } else if (filename == "LOCK") {
+    *type = FileType::kLockFile;
+  } else if (filename.starts_with(kManifestPrefix)) {
+    if (!ParseNumber(filename.substr(kManifestPrefix.size()), &value)) {
+      return false;
     }
-    value = value * 10 + d;
-    ++digits;
-  }
-  if (digits == 0) {
-    return false;
-  }
-  const std::string_view suffix = filename.substr(digits);
-  if (suffix == ".log") {
-    *type = FileType::kWalFile;
-  } else if (suffix == ".sst") {
-    *type = FileType::kTableFile;
-  } else if (suffix == ".tmp") {
-    *type = FileType::kTempFile;
+    *type = FileType::kManifestFile;
   } else {
-    return false;
+    const size_t dot = filename.find('.');
+    if (dot == std::string_view::npos ||
+        !ParseNumber(filename.substr(0, dot), &value)) {
+      return false;
+    }
+    const std::string_view suffix = filename.substr(dot);
+    if (suffix == ".log") {
+      *type = FileType::kWalFile;
+    } else if (suffix == ".sst") {
+      *type = FileType::kTableFile;
+    } else if (suffix == ".tmp") {
+      *type = FileType::kTempFile;
+    } else {
+      return false;
+    }
   }
-  *number = value;
+  *number = FileNumber(value);
   return true;
 }
 
