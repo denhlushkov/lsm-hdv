@@ -1,0 +1,141 @@
+#include "db/version_edit.h"
+
+#include "util/coding.h"
+
+namespace lsm {
+
+namespace {
+
+enum Tag : uint32_t {
+  kComparator = 1,
+  kLogNumber = 2,
+  kNextFileNumber = 3,
+  kLastSequence = 4,
+  kDeletedFile = 5,
+  kNewFile = 6,
+};
+
+bool GetLevel(std::string_view* input, int* level) {
+  uint32_t v = 0;
+  if (!GetVarint32(input, &v) || v >= static_cast<uint32_t>(kNumLevels)) {
+    return false;
+  }
+  *level = static_cast<int>(v);
+  return true;
+}
+
+bool GetFileNumber(std::string_view* input, FileNumber* number) {
+  uint64_t v = 0;
+  if (!GetVarint64(input, &v)) {
+    return false;
+  }
+  *number = FileNumber(v);
+  return true;
+}
+
+}  // namespace
+
+void VersionEdit::EncodeTo(std::string* dst) const {
+  if (comparator_name) {
+    PutVarint32(dst, kComparator);
+    PutLengthPrefixedSlice(dst, *comparator_name);
+  }
+  if (log_number) {
+    PutVarint32(dst, kLogNumber);
+    PutVarint64(dst, log_number->value);
+  }
+  if (next_file_number) {
+    PutVarint32(dst, kNextFileNumber);
+    PutVarint64(dst, next_file_number->value);
+  }
+  if (last_sequence) {
+    PutVarint32(dst, kLastSequence);
+    PutVarint64(dst, *last_sequence);
+  }
+  for (const auto& [level, number] : deleted_files) {
+    PutVarint32(dst, kDeletedFile);
+    PutVarint32(dst, static_cast<uint32_t>(level));
+    PutVarint64(dst, number.value);
+  }
+  for (const auto& [level, meta] : new_files) {
+    PutVarint32(dst, kNewFile);
+    PutVarint32(dst, static_cast<uint32_t>(level));
+    PutVarint64(dst, meta.number.value);
+    PutVarint64(dst, meta.file_size);
+    PutVarint64(dst, meta.num_entries);
+    PutLengthPrefixedSlice(dst, meta.smallest);
+    PutLengthPrefixedSlice(dst, meta.largest);
+  }
+}
+
+Status VersionEdit::DecodeFrom(std::string_view input) {
+  *this = VersionEdit();
+  while (!input.empty()) {
+    uint32_t tag = 0;
+    if (!GetVarint32(&input, &tag)) {
+      return Status::Corruption("version edit: bad tag");
+    }
+    bool ok = true;
+    switch (tag) {
+      case kComparator: {
+        std::string_view name;
+        ok = GetLengthPrefixedSlice(&input, &name);
+        if (ok) {
+          comparator_name = std::string(name);
+        }
+        break;
+      }
+      case kLogNumber: {
+        FileNumber n;
+        ok = GetFileNumber(&input, &n);
+        log_number = n;
+        break;
+      }
+      case kNextFileNumber: {
+        FileNumber n;
+        ok = GetFileNumber(&input, &n);
+        next_file_number = n;
+        break;
+      }
+      case kLastSequence: {
+        uint64_t seq = 0;
+        ok = GetVarint64(&input, &seq) && seq <= kMaxSequenceNumber;
+        last_sequence = seq;
+        break;
+      }
+      case kDeletedFile: {
+        int level = 0;
+        FileNumber n;
+        ok = GetLevel(&input, &level) && GetFileNumber(&input, &n);
+        deleted_files.emplace(level, n);
+        break;
+      }
+      case kNewFile: {
+        int level = 0;
+        FileMetaData meta;
+        std::string_view smallest;
+        std::string_view largest;
+        ok = GetLevel(&input, &level) && GetFileNumber(&input, &meta.number) &&
+             GetVarint64(&input, &meta.file_size) &&
+             GetVarint64(&input, &meta.num_entries) &&
+             GetLengthPrefixedSlice(&input, &smallest) &&
+             GetLengthPrefixedSlice(&input, &largest) &&
+             smallest.size() >= kTagSize && largest.size() >= kTagSize;
+        meta.smallest = std::string(smallest);
+        meta.largest = std::string(largest);
+        new_files.emplace_back(level, std::move(meta));
+        break;
+      }
+      default:
+        return Status::Corruption("version edit: unknown tag " +
+                                  std::to_string(tag));
+    }
+    if (!ok) {
+      return Status::Corruption("version edit: malformed field " +
+                                std::to_string(tag));
+    }
+  }
+  return Status::OK();
+}
+
+}  // namespace lsm
