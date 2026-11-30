@@ -16,6 +16,13 @@ endif()
 
 option(LSM_BUILD_TESTS "Build the test suite" ON)
 option(LSM_WITH_RAPIDCHECK "Build property-based tests (RapidCheck)" ON)
+option(LSM_BUILD_FUZZERS "Build the fuzz targets with their standalone driver" ON)
+option(LSM_LIBFUZZER "Also build libFuzzer binaries of the fuzz targets (clang)" OFF)
+option(LSM_BUILD_BENCHMARKS "Build the benchmark program (B-01..B-03)" ON)
+option(LSM_COVERAGE "Instrument for coverage (llvm-cov with clang, gcov with gcc)" OFF)
+option(LSM_MULL "Instrument the core library for mutation testing with Mull (clang)" OFF)
+set(LSM_MULL_PLUGIN "" CACHE FILEPATH
+  "Mull IR frontend plugin, e.g. /usr/lib/mull-ir-frontend-17")
 option(LSM_WERROR "Treat compiler warnings as errors" OFF)
 set(LSM_SANITIZE "" CACHE STRING
   "Comma separated list of sanitizers (e.g. address,undefined or thread)")
@@ -39,6 +46,22 @@ else()
     target_compile_options(lsm_compile_options INTERFACE
       -fsanitize=${LSM_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
     target_link_options(lsm_compile_options INTERFACE -fsanitize=${LSM_SANITIZE})
+  endif()
+  if(LSM_LIBFUZZER)
+    # Coverage feedback for libFuzzer from every object, not only the
+    # fuzz target itself (fuzz/CMakeLists.txt links with -fsanitize=fuzzer).
+    target_compile_options(lsm_compile_options INTERFACE -fsanitize=fuzzer-no-link)
+  endif()
+  if(LSM_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Source-based coverage for llvm-cov (scripts/coverage.sh, gate G-01).
+    target_compile_options(lsm_compile_options INTERFACE
+      -fprofile-instr-generate -fcoverage-mapping -O0 -g)
+    target_link_options(lsm_compile_options INTERFACE -fprofile-instr-generate)
+  elseif(LSM_COVERAGE)
+    # gcov/lcov. Atomic counters: the engine and its tests are multi-threaded.
+    target_compile_options(lsm_compile_options INTERFACE
+      --coverage -fprofile-update=atomic -O0 -g)
+    target_link_options(lsm_compile_options INTERFACE --coverage)
   endif()
 endif()
 
@@ -67,10 +90,15 @@ add_library(lsm STATIC
   src/db/dbformat.cc
   src/db/filename.cc
   src/db/builder.cc
+  src/db/version_edit.cc
+  src/db/version_set.cc
+  src/db/db_iter.cc
+  src/db/db_impl.cc
+  src/compaction/merging_iterator.cc
+  src/compaction/compaction.cc
   src/memtable/memtable.cc
   src/wal/log_writer.cc
   src/wal/log_reader.cc
-  src/wal/wal_replay.cc
   src/filter/bloom_filter.cc
   src/cache/lru_cache.cc
   src/sstable/format.cc
@@ -86,15 +114,33 @@ target_link_libraries(lsm
   PUBLIC  Threads::Threads
   PRIVATE lsm_compile_options)
 
+if(LSM_MULL)
+  # Only the core library carries mutants; tests and drivers stay intact.
+  # mull-runner then runs a test binary once per mutant (see mull.yml).
+  if(NOT LSM_MULL_PLUGIN)
+    message(FATAL_ERROR "LSM_MULL needs LSM_MULL_PLUGIN (the Mull IR frontend)")
+  endif()
+  target_compile_options(lsm PRIVATE
+    -fpass-plugin=${LSM_MULL_PLUGIN} -g -grecord-command-line -O0)
+endif()
+
 # Internal headers are needed by white-box tests.
 add_library(lsm_internal INTERFACE)
 target_include_directories(lsm_internal INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(lsm_internal INTERFACE lsm)
 
 # ---------------------------------------------------------------------------
-# Tests
+# Tests, fuzz targets and benchmarks
 # ---------------------------------------------------------------------------
-if(LSM_BUILD_TESTS)
+if(LSM_BUILD_TESTS OR LSM_BUILD_FUZZERS)
   enable_testing()
+endif()
+if(LSM_BUILD_TESTS)
   add_subdirectory(tests)
+endif()
+if(LSM_BUILD_FUZZERS)
+  add_subdirectory(fuzz)
+endif()
+if(LSM_BUILD_BENCHMARKS)
+  add_subdirectory(bench)
 endif()
