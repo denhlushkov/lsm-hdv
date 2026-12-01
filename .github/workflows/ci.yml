@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "libFuzzer time per target in seconds (G-04: 5 targets x 720 = 1 hour)"
+        default: "120"
 
 jobs:
   linux:
@@ -50,6 +55,96 @@ jobs:
           else
             ctest --test-dir build --output-on-failure --parallel 4
           fi
+      - name: Benchmarks (B-01..B-03)
+        if: matrix.name == 'gcc-release'
+        run: build/bench/lsm_bench --num=200000 --reads=100000
+
+  # G-01: source-based line and branch coverage of the core library (src/)
+  # with llvm-cov; fails below 92 % of lines or 90 % of branches.
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-18 llvm-18
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=clang++-18 -DLSM_COVERAGE=ON -DLSM_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test, coverage report and gate
+        run: LLVM_SUFFIX=-18 bash scripts/coverage.sh build 92 90
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-html
+          path: build/coverage-html
+
+  # F-01/F-02 with libFuzzer, ASan and UBSan, on the seed corpus of each
+  # target. The standalone drivers already run in every ctest run.
+  fuzz:
+    runs-on: ubuntu-24.04
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '120' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Reduce mmap entropy for sanitizers
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_COMPILER=clang++ -DLSM_LIBFUZZER=ON
+          -DLSM_SANITIZE=address,undefined -DLSM_BUILD_TESTS=OFF
+          -DLSM_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Fuzz
+        run: |
+          for t in wal_reader block table version_edit recovery; do
+            setarch "$(uname -m)" -R build/fuzz/fuzz_${t}_standalone --write-seeds=corpus/$t
+            setarch "$(uname -m)" -R build/fuzz/fuzz_$t \
+              -max_total_time=$FUZZ_SECONDS -print_final_stats=1 corpus/$t
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: crash-*
+
+  # G-02: mutation testing with Mull. Reports the mutation score; does not
+  # gate the build yet (see docs/DESIGN.md 9.4).
+  mutation:
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Mull 0.34.2 and clang 15
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build clang-15
+          curl -sSLf -o mull.deb https://github.com/mull-project/mull/releases/download/0.34.2/Mull-15-0.34.2-LLVM-15.0.7-ubuntu-amd64-22.04.deb
+          sudo apt-get install -y ./mull.deb
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=clang++-15 -DLSM_MULL=ON
+          -DLSM_MULL_PLUGIN=/usr/lib/mull-ir-frontend-15
+          -DLSM_WITH_RAPIDCHECK=OFF -DLSM_BUILD_FUZZERS=OFF -DLSM_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Run mutants
+        env:
+          # The exhaustive crash and fault loops take seconds per run; the
+          # unit tests of each module are what should kill its mutants.
+          GTEST_FILTER: "-EngineCrashTest.*:EngineFaultTest.*:EngineTest.D01_*:EngineStdEnvTest.*"
+        run: mull-runner-15 --reporters=Elements --reporters=IDE --report-dir=mull-report build/tests/lsm_tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mull-report
+          path: mull-report
 
   windows-mingw:
     runs-on: windows-latest
