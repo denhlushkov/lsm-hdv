@@ -114,11 +114,38 @@ jobs:
           name: fuzz-crashes
           path: crash-*
 
-  # G-02: mutation testing with Mull. Reports the mutation score; does not
-  # gate the build yet (see docs/DESIGN.md 9.4).
+  # G-02: mutation testing with Mull, one job per module: only the module is
+  # mutated, and only its unit tests run for each mutant, so every job fits
+  # the runner time limit. Reports the mutation score; does not gate the
+  # build yet (see docs/DESIGN.md 9.5).
   mutation:
+    name: mutation-${{ matrix.module }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 330
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: util
+            tests: "CodingTest.*:ComparatorTest.*:Crc32Test.*:MurmurHashTest.*:StatusTest.*:ArenaTest.*:RandomTest.*"
+          - module: env
+            tests: "DirNameTest.*:*EnvContractTest.*:MemEnvTest.*:StdEnvTest.*"
+          - module: memtable
+            tests: "SkipListTest.*:MemTableTest.*:MemTableIteratorTest.*"
+          - module: wal
+            tests: "Wal*"
+          - module: filter
+            tests: "BloomFilterTest.*:FilterBlockBuilderTest.*"
+          - module: cache
+            tests: "LRUCacheTest.*:TableBlockCacheTest.*"
+          - module: sstable
+            tests: "Block*:CraftedBlockTest.*:TableTest.*:TableBlockCacheTest.*"
+          - module: compaction
+            tests: "CompactionIteratorTest.*:CompactionTest.*:MergingIteratorTest.*"
+          - module: db
+            # The exhaustive crash and fault loops take seconds per run.
+            tests: "FileNameTest.*:InternalKeyTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:Engine*-EngineCrashTest.*:EngineFaultTest.*:EngineTest.D01_*:EngineStdEnvTest.*"
     steps:
       - uses: actions/checkout@v4
       - name: Install Mull 0.34.2 and clang 15
@@ -126,6 +153,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ninja-build clang-15
           curl -sSLf -o mull.deb https://github.com/mull-project/mull/releases/download/0.34.2/Mull-15-0.34.2-LLVM-15.0.7-ubuntu-amd64-22.04.deb
           sudo apt-get install -y ./mull.deb
+      - name: Mutate only src/${{ matrix.module }}
+        run: printf "includePaths:\n  - '.*/src/%s/.*'\n" "${{ matrix.module }}" >> mull.yml
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -136,15 +165,23 @@ jobs:
         run: cmake --build build --parallel
       - name: Run mutants
         env:
-          # The exhaustive crash and fault loops take seconds per run; the
-          # unit tests of each module are what should kill its mutants.
-          GTEST_FILTER: "-EngineCrashTest.*:EngineFaultTest.*:EngineTest.D01_*:EngineStdEnvTest.*"
-        run: mull-runner-15 --reporters=Elements --reporters=IDE --report-dir=mull-report build/tests/lsm_tests
+          # The unit tests of each module are what should kill its mutants;
+          # a mutant is killed at the first failing test.
+          GTEST_FILTER: ${{ matrix.tests }}
+          GTEST_FAIL_FAST: "1"
+        run: |
+          set -o pipefail
+          mull-runner-15 --allow-surviving --reporters=Elements --reporters=IDE \
+            --report-dir=mull-report --report-name=${{ matrix.module }} \
+            build/tests/lsm_tests 2>&1 | tee mull.log
+          echo "src/${{ matrix.module }}: $(grep -ho 'Survived mutants ([0-9]*/[0-9]*)' mull-report/*.txt), $(grep -ho 'Mutation score: [0-9]*%' mull-report/*.txt)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mull-report
-          path: mull-report
+          name: mull-report-${{ matrix.module }}
+          path: |
+            mull-report
+            mull.log
 
   windows-mingw:
     runs-on: windows-latest

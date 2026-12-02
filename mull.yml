@@ -2,8 +2,10 @@
 #
 # Build with clang and -DLSM_MULL=ON -DLSM_MULL_PLUGIN=<mull-ir-frontend>,
 # then run e.g. `mull-runner-15 build/tests/lsm_tests` (see the mutation job
-# in .github/workflows/ci.yml). Only the core library is instrumented
-# (CMakeLists.txt), and the paths below are excluded as well.
+# in .github/workflows/ci.yml, which adds includePaths for one module and
+# runs only that module's tests). Every program is instrumented, so that
+# inline code of the core headers carries the mutants in the test programs
+# too (CMakeLists.txt); the sources below are excluded.
 mutators:
   - cxx_comparison          # < <= > >= == != (M-01, M-03)
   - cxx_boundary            # off-by-one in bounds (M-03)
@@ -17,4 +19,7 @@ excludePaths:
   - .*/tests/.*
   - .*/fuzz/.*
   - .*/bench/.*
-timeout: 20000  # ms per mutant run
+  - .*/tools/.*
+# ms per run of the test program, the warm-up run without mutants included;
+# the instrumented -O0 build is several times slower than a release build.
+timeout: 120000

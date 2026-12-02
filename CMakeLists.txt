@@ -21,7 +21,7 @@ option(LSM_LIBFUZZER "Also build libFuzzer binaries of the fuzz targets (clang)"
 option(LSM_BUILD_BENCHMARKS "Build the benchmark program (B-01..B-03)" ON)
 option(LSM_BUILD_TOOLS "Build lsm_cli, lsm_crashtest and lsm_soak" ON)
 option(LSM_COVERAGE "Instrument for coverage (llvm-cov with clang, gcov with gcc)" OFF)
-option(LSM_MULL "Instrument the core library for mutation testing with Mull (clang)" OFF)
+option(LSM_MULL "Mutation testing of the core library with Mull (clang)" OFF)
 set(LSM_MULL_PLUGIN "" CACHE FILEPATH
   "Mull IR frontend plugin, e.g. /usr/lib/mull-ir-frontend-17")
 option(LSM_WERROR "Treat compiler warnings as errors" OFF)
@@ -116,12 +116,16 @@ target_link_libraries(lsm
   PRIVATE lsm_compile_options)
 
 if(LSM_MULL)
-  # Only the core library carries mutants; tests and drivers stay intact.
-  # mull-runner then runs a test binary once per mutant (see mull.yml).
+  # Mutants are taken from the core sources only (mull.yml excludes tests,
+  # fuzz targets, benchmarks and tools). Inline functions and templates of
+  # the core headers are compiled into the test programs as well, and the
+  # linker keeps one copy of each, so every program gets the plugin: else
+  # the tests could run an unmutated copy. mull-runner then runs a test
+  # binary once per mutant.
   if(NOT LSM_MULL_PLUGIN)
     message(FATAL_ERROR "LSM_MULL needs LSM_MULL_PLUGIN (the Mull IR frontend)")
   endif()
-  target_compile_options(lsm PRIVATE
+  target_compile_options(lsm_compile_options INTERFACE
     -fpass-plugin=${LSM_MULL_PLUGIN} -g -grecord-command-line -O0)
 endif()
 
