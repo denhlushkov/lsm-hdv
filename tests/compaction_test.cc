@@ -177,6 +177,20 @@ TEST_F(CompactionIteratorTest, ValueOverAnOlderTombstoneIsKept) {
             (std::vector<std::string>{"a@9=new"}));
 }
 
+// Seek lands on the next kept entry: a key whose newest version is a
+// tombstone is skipped.
+TEST_F(CompactionIteratorTest, SeekSkipsDroppedEntries) {
+  auto it = NewCompactionIterator(
+      std::make_unique<VectorIterator>(
+          test::InternalEntries(icmp_, {PutEntry("a", 1, "a1"), DeleteEntry("b", 4),
+                                        PutEntry("b", 2, "b2"), PutEntry("c", 3, "c3")}),
+          Status::OK(), &icmp_),
+      BytewiseComparator(), &stats_);
+  it->Seek(MakeInternalKey("b", kMaxSequenceNumber, kValueTypeForSeek));
+  ASSERT_TRUE(it->Valid());
+  EXPECT_EQ(it->value(), "c3");
+}
+
 TEST_F(CompactionIteratorTest, EmptyUserKeyAndEmptyInput) {
   EXPECT_EQ(Kept({PutEntry("", 3, "e3"), PutEntry("", 1, "e1")}),
             (std::vector<std::string>{"@3=e3"}));
@@ -342,6 +356,20 @@ TEST_F(CompactionTest, SplitsOutputsAtTheTargetSize) {
     EXPECT_LT(meta.file_size, 4096u + 4096u);  // cut near the target
   }
   EXPECT_EQ(ReadOutputs(result), expected);
+}
+
+// An output is closed as soon as its size reaches the target, so a target
+// of 0 gives every entry a file of its own.
+TEST_F(CompactionTest, ZeroTargetSizeGivesOneEntryPerOutput) {
+  CompactionInputs inputs;
+  inputs.level0 = {Table(3, {PutEntry("a", 3, "v"), PutEntry("b", 3, "v"),
+                             PutEntry("c", 3, "v")})};
+  CompactionResult result;
+  ASSERT_OK(Run(env_.get(), inputs, 0, &result));
+  ASSERT_EQ(result.outputs.size(), 3u);
+  for (const auto& meta : result.outputs) {
+    EXPECT_EQ(meta.num_entries, 1u);
+  }
 }
 
 TEST_F(CompactionTest, OnlyTombstonesWriteNoFile) {

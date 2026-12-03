@@ -35,6 +35,16 @@ TEST(LRUCacheTest, InsertThenLookupFindsValues) {
   EXPECT_EQ(cache.TotalCharge(), 2u);
 }
 
+TEST(LRUCacheTest, DestroyedCacheReleasesItsValues) {
+  auto value = std::make_shared<int>(7);
+  const std::weak_ptr<int> weak = value;
+  {
+    LRUCache cache(1000, 2);
+    cache.Insert("k", std::move(value), 1);
+  }
+  EXPECT_TRUE(weak.expired());
+}
+
 TEST(LRUCacheTest, StatsCountHitsMissesAndInserts) {
   LRUCache cache(1000, 0);
   EXPECT_EQ(Get(cache, "a"), -1);
@@ -295,6 +305,15 @@ TEST(TableBlockCacheTest, OffsetsAreDistinctKeys) {
   ASSERT_NE(view.Lookup(0), nullptr);
   EXPECT_NE(view.Lookup(0)->contents().find("zero"), std::string_view::npos);
   EXPECT_EQ(view.Lookup(1), nullptr);
+}
+
+TEST(TableBlockCacheTest, BlocksAreChargedTheirSize) {
+  LRUCache cache(1 << 20, 0);
+  TableBlockCache view(&cache);
+  auto block = OneEntryBlock(std::string(100, 'v'));
+  const size_t size = block->size();
+  view.Insert(0, std::move(block));
+  EXPECT_EQ(cache.TotalCharge(), size);
 }
 
 TEST(TableBlockCacheTest, ViewWithoutCacheCachesNothing) {

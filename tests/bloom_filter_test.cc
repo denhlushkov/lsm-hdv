@@ -170,6 +170,14 @@ TEST(BloomFilterTest, UnknownProbeCountIsTreatedAsMatch) {
   EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("anything", filter));
 }
 
+// The limits of the encoding: one byte of bits, and kMaxProbes probes.
+TEST(BloomFilterTest, SmallestBitArrayAndLargestProbeCountAreUsed) {
+  EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("key", std::string("\xff\x01", 2)));
+  std::string no_bits(8, '\0');
+  no_bits.push_back(static_cast<char>(BloomFilterPolicy::kMaxProbes));
+  EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("key", no_bits));
+}
+
 TEST(FilterBlockBuilderTest, ConsecutiveDuplicatesAreAddedOnce) {
   FilterBlockBuilder builder(Policy(10));
   builder.AddKey("a");

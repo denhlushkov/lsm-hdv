@@ -149,6 +149,27 @@ TEST(BlockTest, SingleEmptyEntryRoundTrips) {
   EXPECT_EQ(ReadAllEntries(MakeBlock(contents)), entries);
 }
 
+// The whole common prefix is shared, however long it is.
+TEST(BlockBuilderTest, LongCommonPrefixIsSharedInFull) {
+  const std::string prefix(100, 'p');
+  const std::string expected = std::string("\x00\x65\x01", 3) + prefix + "a1" +
+                               std::string("\x64\x01\x01", 3) + "b2" +
+                               Fixed32(0) + Fixed32(1);
+  EXPECT_EQ(BuildBlockContents({{prefix + "a", "1"}, {prefix + "b", "2"}}, 16),
+            expected);
+}
+
+// The table builder cuts blocks by this estimate.
+TEST(BlockBuilderTest, SizeEstimateIsTheFinishedSize) {
+  BlockBuilder builder(2, BytewiseComparator());
+  EXPECT_EQ(builder.CurrentSizeEstimate(), 8u);  // restart 0 and the count
+  for (const auto& k : test::KeysWithLongSharedPrefixes(9)) {
+    builder.Add(k, "value");
+  }
+  const size_t estimate = builder.CurrentSizeEstimate();
+  EXPECT_EQ(estimate, builder.Finish().size());
+}
+
 TEST(BlockTest, PrefixCompressionShrinksSharedPrefixes) {
   Entries entries;
   for (const auto& k : test::KeysWithLongSharedPrefixes(200)) {
@@ -256,6 +277,13 @@ TEST(BlockCreateTest, TooShortIsCorruption) {
   EXPECT_EQ(block, nullptr);
 }
 
+TEST(BlockCreateTest, FailureLeavesNoBlock) {
+  std::shared_ptr<const Block> block = BuildBlock({{"a", "1"}}, 16);
+  ASSERT_NE(block, nullptr);
+  EXPECT_TRUE(Block::Create("", &block).is_corruption());
+  EXPECT_EQ(block, nullptr);
+}
+
 TEST(BlockCreateTest, ZeroRestartsIsCorruption) {
   std::shared_ptr<const Block> block;
   EXPECT_TRUE(Block::Create(Fixed32(0), &block).is_corruption());
@@ -324,6 +352,16 @@ TEST_F(CraftedBlockTest, EntryLongerThanRegionIsCorruption) {
   EXPECT_TRUE(s.is_corruption()) << s;
 }
 
+// Two bytes are left after the last entry: too few for an entry header,
+// which must not be read on into the restart array.
+TEST_F(CraftedBlockTest, CutEntryHeaderIsCorruption) {
+  const std::string contents =
+      Entry(0, 1, 1, "a1") + std::string(2, '\0') + Fixed32(0) + Fixed32(1);
+  Status s;
+  EXPECT_EQ(Scan(contents, &s), std::vector<std::string>{"a"});
+  EXPECT_TRUE(s.is_corruption()) << s;
+}
+
 TEST_F(CraftedBlockTest, RestartEntryWithSharedPrefixIsCorruptionOnScan) {
   const std::string contents = Entry(0, 1, 1, "a1") + Entry(1, 1, 1, "b2") +
                                Fixed32(0) + Fixed32(5) + Fixed32(2);
@@ -386,6 +424,18 @@ TEST_F(CraftedBlockTest, MalformedInternalKeyIsCorruption) {
   const InternalKeyComparator icmp(BytewiseComparator());
   auto it = NewBlockIterator(MakeBlock(contents), &icmp);
   it->SeekToFirst();
+  EXPECT_FALSE(it->Valid());
+  EXPECT_TRUE(it->status().is_corruption());
+}
+
+// The binary search of Seek checks the restart keys it compares.
+TEST_F(CraftedBlockTest, MalformedRestartKeyIsCorruptionOnSeek) {
+  const std::string key = MakeInternalKey("a", 1, kTypeValue);
+  const std::string contents = Entry(0, 9, 1, key + "1") + Entry(0, 3, 1, "abc1") +
+                               Fixed32(0) + Fixed32(13) + Fixed32(2);
+  const InternalKeyComparator icmp(BytewiseComparator());
+  auto it = NewBlockIterator(MakeBlock(contents), &icmp);
+  it->Seek(MakeInternalKey("b", 1, kTypeValue));
   EXPECT_FALSE(it->Valid());
   EXPECT_TRUE(it->status().is_corruption());
 }

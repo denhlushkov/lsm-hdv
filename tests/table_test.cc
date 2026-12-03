@@ -1,5 +1,6 @@
 // Tests for SSTable building and reading (design doc: 4.3, 9.2, U-04, F-01).
 #include <atomic>
+#include <cstdint>
 #include <iterator>
 #include <latch>
 #include <map>
@@ -14,6 +15,7 @@
 #include "db/dbformat.h"
 #include "fault_env.h"
 #include "sstable/block.h"
+#include "sstable/block_builder.h"
 #include "sstable/format.h"
 #include "sstable/table.h"
 #include "sstable/table_builder.h"
@@ -219,6 +221,63 @@ TEST_F(TableTest, SeekPositionsAtFirstKeyGreaterOrEqual) {
   EXPECT_OK(it->status());
 }
 
+// ScanTable collects into a map, which would hide a repeated entry.
+TEST_F(TableTest, ScanYieldsEveryEntryOnceInOrder) {
+  const KVMap data = test::NumberedData(500);
+  Build(data);
+  ASSERT_GT(last_num_blocks_, 1u);
+  std::shared_ptr<Table> table;
+  ASSERT_OK(Open(&table));
+  std::vector<std::string> keys;
+  auto it = table->NewIterator();
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    keys.emplace_back(it->key());
+    ASSERT_LE(keys.size(), data.size());
+  }
+  EXPECT_OK(it->status());
+  std::vector<std::string> expected;
+  for (const auto& [k, v] : data) {
+    expected.push_back(k);
+  }
+  EXPECT_EQ(keys, expected);
+}
+
+TEST_F(TableTest, PointLookupsOfLongKeysFindEveryKey) {
+  KVMap data;
+  for (int i = 0; i < 200; ++i) {
+    data[std::string(60, 'k') + test::NumberKey(i)] = "v" + std::to_string(i);
+  }
+  TableOptions opts = test::PlainTableOptions();
+  opts.block_size = 256;
+  Build(data, opts);
+  ASSERT_GT(last_num_blocks_, 10u);
+  std::shared_ptr<Table> table;
+  ASSERT_OK(Open(&table, nullptr, opts));
+  for (const auto& [k, v] : data) {
+    std::string value;
+    bool found = false;
+    ASSERT_OK(table->Get(k, &value, &found));
+    ASSERT_TRUE(found) << k;
+    EXPECT_EQ(value, v);
+  }
+}
+
+// The iterator keeps its data block while seeks stay inside it.
+TEST_F(TableTest, SeeksWithinTheCurrentBlockReadItOnce) {
+  const KVMap data = test::NumberedData(500);
+  Build(data);
+  std::shared_ptr<Table> table;
+  ASSERT_OK(Open(&table));  // no block cache
+  auto it = table->NewIterator();
+  auto k = data.begin();
+  for (int i = 0; i < 3; ++i, ++k) {
+    it->Seek(k->first);
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->key(), k->first);
+  }
+  EXPECT_EQ(table->GetStats().block_reads, 1u);
+}
+
 // ----------------------------------------------- filter and cache
 
 TEST_F(TableTest, FilterRejectionsAreCountedExactly) {
@@ -390,6 +449,36 @@ TEST_F(TableTest, MalformedInternalKeyIsRejected) {
   builder.Abandon();
 }
 
+TEST_F(TableTest, EntryAtTheSizeLimitsIsAccepted) {
+  TableOptions opts = test::PlainTableOptions();
+  opts.block_size = SIZE_MAX;  // keep the block in memory
+  std::unique_ptr<WritableFile> file;
+  ASSERT_OK(env_.NewWritableFile(kFile, &file));
+  TableBuilder builder(opts, file.get());
+  builder.Add(std::string(kMaxKeySize + kTagSize, 'k'), std::string(kMaxValueSize, 'v'));
+  EXPECT_OK(builder.status());
+  builder.Abandon();
+}
+
+TEST_F(TableTest, OversizedValueIsRejected) {
+  std::unique_ptr<WritableFile> file;
+  ASSERT_OK(env_.NewWritableFile(kFile, &file));
+  TableBuilder builder(test::PlainTableOptions(), file.get());
+  builder.Add("k", std::string(kMaxValueSize + 1, 'v'));
+  EXPECT_TRUE(builder.status().is_invalid_argument());
+  builder.Abandon();
+}
+
+// A data block is cut as soon as its size estimate reaches block_size.
+TEST_F(TableTest, BlockIsCutWhenItReachesBlockSize) {
+  BlockBuilder one_entry(16, BytewiseComparator());
+  one_entry.Add("k1", "v");
+  TableOptions opts = test::PlainTableOptions();
+  opts.block_size = one_entry.CurrentSizeEstimate();
+  Build({{"k1", "v"}, {"k2", "v"}}, opts);
+  EXPECT_EQ(last_num_blocks_, 2u);
+}
+
 TEST_F(TableTest, OversizedKeyIsRejected) {
   std::unique_ptr<WritableFile> file;
   ASSERT_OK(env_.NewWritableFile(kFile, &file));
@@ -419,6 +508,17 @@ TEST_F(TableTest, NotAnSSTableIsCorruption) {
   const Status s = Open(&table);
   EXPECT_TRUE(s.is_corruption()) << s;
   EXPECT_NE(s.message().find("magic"), std::string::npos);
+  EXPECT_EQ(table, nullptr);
+}
+
+TEST_F(TableTest, FailedOpenLeavesNoTable) {
+  Build(test::NumberedData(10));
+  std::shared_ptr<Table> table;
+  ASSERT_OK(Open(&table));
+  std::unique_ptr<RandomAccessFile> file;
+  ASSERT_OK(env_.NewRandomAccessFile(kFile, &file));
+  EXPECT_TRUE(Table::Open(test::PlainTableOptions(), std::move(file), 5, nullptr, &table)
+                  .is_corruption());
   EXPECT_EQ(table, nullptr);
 }
 
@@ -489,6 +589,42 @@ TEST_F(TableTest, IndexHandleOutOfRangeIsCorruption) {
   EXPECT_NE(s.message().find("out of range"), std::string::npos);
 }
 
+// The index block is the last one: one byte more runs into the footer.
+TEST_F(TableTest, IndexBlockRunningIntoTheFooterIsOutOfRange) {
+  Build(test::NumberedData(50));
+  std::string bad = Contents();
+  EncodeFixed64(FooterField(&bad, Footer::kIndexHandleOffset + 8),
+                test::ReadFooter(bad).index_handle().size() + 1);
+  FixFooterCrc(&bad);
+  Overwrite(bad);
+  std::shared_ptr<Table> table;
+  const Status s = Open(&table);
+  EXPECT_TRUE(s.is_corruption()) << s;
+  EXPECT_NE(s.message().find("out of range"), std::string::npos) << s;
+}
+
+// An index entry that breaks the block format although the index block's
+// CRC is right: every index entry is a restart point, so its shared prefix
+// length must be 0.
+TEST_F(TableTest, DamagedIndexEntryIsCorruptionOnScan) {
+  Build(test::NumberedData(500));
+  std::string bad = Contents();
+  const BlockHandle index = test::ReadFooter(bad).index_handle();
+  char* const block = bad.data() + index.offset();
+  const size_t size = index.size();
+  const uint32_t num_restarts = DecodeFixed32(block + size - 4);
+  ASSERT_GT(num_restarts, 2u);
+  const uint32_t second = DecodeFixed32(block + size - 4 * (1 + num_restarts) + 4);
+  block[second] = 1;  // shared prefix length of the second entry
+  EncodeFixed32(block + size, crc32::Value(block, size));
+  Overwrite(bad);
+  std::shared_ptr<Table> table;
+  ASSERT_OK(Open(&table));
+  Status s;
+  test::ScanTable(*table, &s);
+  EXPECT_TRUE(s.is_corruption()) << s;
+}
+
 TEST_F(TableTest, DamagedIndexBlockIsCorruption) {
   Build(test::NumberedData(500));
   std::string bad = Contents();
@@ -529,6 +665,61 @@ TEST(BlockInRangeTest, Boundaries) {
   EXPECT_FALSE(BlockInRange(BlockHandle(UINT64_MAX, 1), 10));
 }
 
+// A file in memory that returns views of its own memory, as an mmap-based
+// file would, instead of filling the scratch buffer. It can fail every read.
+class ViewFile final : public RandomAccessFile {
+ public:
+  explicit ViewFile(std::string data, bool fail = false)
+      : data_(std::move(data)), fail_(fail) {}
+  Status Read(uint64_t offset, size_t n, std::string_view* result,
+              char* /*scratch*/) const override {
+    if (fail_) {
+      *result = {};
+      return Status::IOError("injected read error");
+    }
+    *result = std::string_view(data_).substr(std::min<uint64_t>(offset, data_.size()), n);
+    return Status::OK();
+  }
+
+ private:
+  std::string data_;
+  bool fail_;
+};
+
+// A block as stored in a table: contents and the CRC trailer.
+std::string StoredBlock(const std::string& contents) {
+  std::string stored = contents;
+  PutFixed32(&stored, crc32::Value(contents));
+  return stored;
+}
+
+TEST(BlockReadTest, ViewOfTheFilesMemoryIsCopied) {
+  const std::string contents(100, 'b');
+  const ViewFile file(StoredBlock(contents));
+  std::string read;
+  ASSERT_OK(ReadBlock(&file, 104, BlockHandle(0, 100), true, &read));
+  EXPECT_EQ(read, contents);
+}
+
+TEST(BlockReadTest, ContentsAreEmptyAfterEveryError) {
+  const std::string stored = StoredBlock(std::string(100, 'b'));
+  std::string damaged = stored;
+  damaged[0] ^= 0x01;
+  std::string contents;
+  auto read = [&](const RandomAccessFile& file, uint64_t data_limit) {
+    contents = "left over";
+    return ReadBlock(&file, data_limit, BlockHandle(0, 100), true, &contents);
+  };
+  EXPECT_TRUE(read(ViewFile(stored), 50).is_corruption());  // out of range
+  EXPECT_EQ(contents, "");
+  EXPECT_TRUE(read(ViewFile(stored, /*fail=*/true), 104).is_io_error());
+  EXPECT_EQ(contents, "");
+  EXPECT_TRUE(read(ViewFile(stored.substr(0, 60)), 104).is_corruption());  // short
+  EXPECT_EQ(contents, "");
+  EXPECT_TRUE(read(ViewFile(damaged), 104).is_corruption());  // checksum
+  EXPECT_EQ(contents, "");
+}
+
 TEST(BlockHandleTest, TruncatedEncodingIsCorruption) {
   std::string encoded;
   BlockHandle(300, 70000).EncodeTo(&encoded);
@@ -563,6 +754,20 @@ TEST_F(TableTest, DamagedDataBlockIsCorruptionOnScan) {
   ASSERT_OK(Open(&table));
   auto it = table->NewIterator();
   it->SeekToFirst();
+  EXPECT_FALSE(it->Valid());
+  EXPECT_TRUE(it->status().is_corruption());
+}
+
+TEST_F(TableTest, DamagedDataBlockIsCorruptionOnSeek) {
+  const KVMap data = test::NumberedData(500);
+  Build(data);
+  std::string bad = Contents();
+  bad[10] ^= 0x20;
+  Overwrite(bad);
+  std::shared_ptr<Table> table;
+  ASSERT_OK(Open(&table));
+  auto it = table->NewIterator();
+  it->Seek(data.begin()->first);
   EXPECT_FALSE(it->Valid());
   EXPECT_TRUE(it->status().is_corruption());
 }
