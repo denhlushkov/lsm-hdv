@@ -368,9 +368,9 @@ M0: Каркас проєкту & CI
 | M2 | Delta/Varint блоки з restart points, SSTable builder/reader, Bloom filter (Murmur3 + Kirsch-Mitzenmacher), шардований LRU block cache, flush MemTable → L0 SSTable, абстракція файлової системи `Env` (реальна ФС + in-memory) | `src/sstable/`, `src/filter/`, `src/cache/`, `src/db/builder.*`, `include/lsm/env.h`, `src/env/` | виконано |
 | M3 | MANIFEST і CURRENT (`VersionEdit`, `VersionSet`), K-way merge (`MergingIterator` на `std::priority_queue`), `CompactionIterator`, компакція L0 → L1 з розбиттям виходу за `target_file_size`; `StorageEngine` (`DBImpl`): окремий WAL на кожну MemTable, один фоновий потік для flush і компакції, відновлення, ітератор зі знімком і межами діапазону, видалення застарілих файлів, блокування каталогу | `src/db/version_*`, `src/compaction/`, `src/db/db_impl.*`, `src/db/db_iter.*`, `include/lsm/db.h` | виконано |
 | M4 | 5 цілей libFuzzer з оракулами статусу (`wal_reader`, `block`, `table`, `version_edit`, `recovery`), автономний драйвер мутацій для запуску тих самих цілей у ctest; підрахунок коду ядра | `fuzz/` | виконано |
-| M5 | Гейт покриття G-01 (llvm-cov) у CI; Mull: конфігурація та CI job (не блокує збірку, див. 9.5); бенчмарки B-01…B-03 | `scripts/coverage.sh`, `mull.yml`, `bench/`, `.github/workflows/ci.yml` | виконано, крім гейта G-02 (9.5) |
+| M5 | Гейт покриття G-01 (llvm-cov) у CI; Mull: конфігурація та CI job (не блокує збірку, див. 9.5); бенчмарки B-01…B-03; інструменти для реального середовища: `lsm_cli` (ручна робота з базою), `lsm_crashtest` (реальне знищення процесу-письменника і перевірка відновлення), `lsm_soak` (тривале навантаження на диску з оракулом `std::map`) | `scripts/coverage.sh`, `mull.yml`, `bench/`, `tools/`, `.github/workflows/ci.yml` | виконано, крім гейта G-02 (9.5) |
 
-**Обсяг коду.** Ядро (`src/` і `include/`, 65 файлів): 5 853 рядки коду без порожніх рядків і рядків-коментарів (7 619 рядків усього) — гейт M4 (≥ 3 500) виконано. Для порівняння: тести — 7 095, фазинг — 552, бенчмарки — 184 рядки коду.
+**Обсяг коду.** Ядро (`src/` і `include/`, 65 файлів): 5 853 рядки коду без порожніх рядків і рядків-коментарів (7 619 рядків усього) — гейт M4 (≥ 3 500) виконано. Для порівняння: тести — 7 095, фазинг — 552, бенчмарки — 184, інструменти — 1 077 рядків коду.
 
 | Модуль | Рядків коду |
 |---|---|
@@ -385,7 +385,7 @@ M0: Каркас проєкту & CI
 | `src/filter/` | 137 |
 | `include/lsm/` | 215 |
 
-**Тести.** ctest запускає 392 тести: 370 тестів Google Test (`lsm_tests`), 17 властивостей RapidCheck (`lsm_property_tests`) і 5 прогонів цілей фазингу з автономним драйвером (`fuzz_<ціль>_smoke`, від 1 500 до 20 000 мутацій кожен). Невдалу властивість RapidCheck можна відтворити: `RC_PARAMS="seed=<seed з виводу>" build/tests/lsm_property_tests`.
+**Тести.** ctest запускає 394 тести: 370 тестів Google Test (`lsm_tests`), 17 властивостей RapidCheck (`lsm_property_tests`), 5 прогонів цілей фазингу з автономним драйвером (`fuzz_<ціль>_smoke`, від 1 500 до 20 000 мутацій кожен) і 2 короткі прогони інструментів на реальній файловій системі (`tools_crash_loop_smoke`: 8 знищень процесу; `tools_soak_smoke`: 20 000 операцій). Невдалу властивість RapidCheck можна відтворити: `RC_PARAMS="seed=<seed з виводу>" build/tests/lsm_property_tests`.
 
 ### 9.2. Рішення, зафіксовані під час реалізації
 
@@ -443,12 +443,12 @@ M0: Каркас проєкту & CI
 | P-03 | `IteratorProperty.P03_StrictlyIncreasingKeys`, `EngineScanTest.*` | — |
 | P-04 | `EngineProperty.P04_ScanIsTheSameAfterCompaction`, `CompactionTest.MergesLevelsKeepingTheNewestValues` | — |
 | PP1–PP3 (з рев'ю) | `TableProperty.PP1_LookupAtEverySnapshotMatchesVersionModel`, `PP2_TwoTablesOnOneCacheReturnTheirOwnData`, `PP3_RestartIntervalOnRawBlocks`; генератори дають довгі записи, спільні префікси та ключі-суфікси | — |
-| D-01 | `EngineTest.D01_MatchesStdMapAfterEveryOperation`: 50 000 операцій (Put, Delete, Get, Scan), звірка з `std::map` після кожної операції, з flush, компакціями й перевідкриттями посередині; `MemTableTest.RandomOperationsMatchVersionModelAfterEveryOp` | — |
+| D-01 | `EngineTest.D01_MatchesStdMapAfterEveryOperation`: 50 000 операцій (Put, Delete, Get, Scan), звірка з `std::map` після кожної операції, з flush, компакціями й перевідкриттями посередині; `MemTableTest.RandomOperationsMatchVersionModelAfterEveryOp`; на реальному диску й довільно довго — `tools/lsm_soak` (`tools_soak_smoke`) | — |
 | D-02 | `EngineScanTest.ScanReturnsTheHalfOpenRange`, `SeekStaysInsideTheRange` (порожній діапазон, діапазон поза ключами, спільні префікси) | оракул — модель `std::map`, не RocksDB (9.7) |
 | F-01 | цілі фазингу `block` і `table` (libFuzzer і `fuzz_*_smoke` у ctest); `TableTest.RandomDamageIsCorruptionOrExactPrefix`, `BlockTest.RandomDamageNeverCrashesAndOnlyReportsCorruption`, `CraftedBlockTest.*`, `BlockCreateTest.*`, `TableTest.*IsCorruption` | — |
 | F-02 | цілі фазингу `wal_reader` і `recovery`; `WalRandomDamageTest.*`, `WalProperty.ChangedByteGivesPrefixAndCorruption`, `CutGivesCompletePrefix` | — |
 | (MANIFEST) | ціль фазингу `version_edit`; `VersionEditTest.EveryPrefixIsCorruptionOrAShorterEdit`, `VersionSetTest.EveryChangedByteOfTheManifestIsDetected` | (поза каталогом) |
-| FI-01 | `WalTest.CutInsideLastRecordIsTornTail`, `WalProperty.CutGivesCompletePrefix`, `EngineTest.TornWalTailIsRecoveredAndLaterWritesSurvive`, `EngineCrashTest.*` (відключення живлення в кожній точці) | — |
+| FI-01 | `WalTest.CutInsideLastRecordIsTornTail`, `WalProperty.CutGivesCompletePrefix`, `EngineTest.TornWalTailIsRecoveredAndLaterWritesSurvive`, `EngineCrashTest.*` (відключення живлення в кожній точці); на реальній ФС — `tools/lsm_crashtest`: процес-письменник знищується (`TerminateProcess`/`SIGKILL`) у випадковий момент, після чого перевіряються всі підтверджені записи (`tools_crash_loop_smoke`) | — |
 | FI-02 | `BuilderTest.DiskFullReportsErrorAndKeepsData`, `EveryFailedCallLeavesNoFileAndRetrySucceeds`, `EngineFaultTest.*` (збій кожного виклику ФС будь-якого типу під час роботи й під час відновлення), `CompactionTest.EveryFailedCallLeavesNoOutput` | — |
 | M-01…M-04 | Mull у CI (job `mutation`) | не прогнано локально, результатів немає (9.5) |
 | S-01, S-03 | увесь набір під `-DLSM_SANITIZE=address,undefined` | Valgrind не запускався (9.7) |
@@ -461,7 +461,7 @@ M0: Каркас проєкту & CI
 |---|---|---|---|
 | G-01 | гілки ≥ 90 %, рядки ≥ 92 % | **94.2 % гілок** (1 375 з 1 460), **94.9 % рядків** (3 947 з 4 159) ядра (`src/`) | clang 14, source-based coverage, `llvm-cov`; усі програми, які запускає ctest; `scripts/coverage.sh` (CI job `coverage` падає нижче гейта) |
 | G-02 | Mull ≥ 80 % (`sstable/`, `memtable/`, `wal/` ≥ 85 %) | **не виміряно** | job `mutation` у CI (Mull 0.34.2, clang 15) звітує, але збірку не блокує; локально Mull не запускався |
-| G-03 | 0 попереджень ASan, UBSan, TSan, Valgrind | ASan+UBSan: 392 з 392; TSan: 392 з 392 | clang 14, Ubuntu 22.04 (WSL), `setarch -R`; ті самі jobs у CI. Valgrind не запускався |
+| G-03 | 0 попереджень ASan, UBSan, TSan, Valgrind | ASan+UBSan: 394 з 394; TSan: 394 з 394 | clang 14, Ubuntu 22.04 (WSL), `setarch -R`; ті самі jobs у CI. Valgrind не запускався |
 | G-04 | ≥ 1 год libFuzzer без падінь | 0 падінь і 0 порушень оракулів за 5 × 12 хв | libFuzzer (clang 14), ASan+UBSan, від корпусу зерен кожної цілі; виконань: `table` 57.7 млн, `block` 29.3 млн, `version_edit` 28.6 млн, `wal_reader` 16.7 млн, `recovery` 1.7 млн |
 | M4 | ядро ≥ 3 500 рядків | 5 853 | 9.1 |
 
@@ -488,7 +488,7 @@ B-01 перевищує ціль ≥ 150 000 оп/с. У B-03 обидва ви�
 
 - **D-02 без RocksDB.** RocksDB не підключено як залежність; граничні випадки сканів перевіряються проти моделі `std::map` (9.4).
 - **L8: власна програма замість Google Benchmark.** Для p50/p99 потрібні затримки окремих операцій, тому `bench/lsm_bench` міряє кожну операцію сам. B-01 пише окремими `Put`: пакетів записів (write batch) в API немає.
-- **L5: без перехоплення системних викликів Linux.** Збої моделюються на рівні `Env`: `FaultInjectionEnv` (збій N-го виклику будь-якого типу, часткові записи, повний диск) і `PowerCutEnv` (лишаються лише синхронізовані дані).
+- **L5: без перехоплення системних викликів Linux.** Збої моделюються на рівні `Env`: `FaultInjectionEnv` (збій N-го виклику будь-якого типу, часткові записи, повний диск) і `PowerCutEnv` (лишаються лише синхронізовані дані). Реальне аварійне завершення процесу перевіряє `tools/lsm_crashtest`; реальне відключення живлення — лише вручну, у віртуальній машині (README, «Testing in a real environment»).
 - **Valgrind (G-03) не запускався;** ті самі класи помилок покривають ASan і LeakSanitizer.
 - **Mull (G-02)** налаштовано, але результату ще немає (9.5).
 - **Один фоновий потік** замість двох (2.3), **два рівні** (L0, L1) замість Size-Tiered/Leveled з багатьма рівнями.

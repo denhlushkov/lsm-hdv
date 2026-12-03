@@ -53,9 +53,11 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-ctest runs 392 tests: 370 GoogleTest cases (`lsm_tests`), 17 RapidCheck
-properties (`lsm_property_tests`) and a smoke run of each of the 5 fuzz
-targets. To replay a failing property, pass the seed that RapidCheck prints:
+ctest runs 394 tests: 370 GoogleTest cases (`lsm_tests`), 17 RapidCheck
+properties (`lsm_property_tests`), a smoke run of each of the 5 fuzz
+targets, and short runs of the crash and soak tools on the real file system
+(see below). To replay a failing property, pass the seed that RapidCheck
+prints:
 
 ```sh
 RC_PARAMS="seed=123456789" build/tests/lsm_property_tests
@@ -70,6 +72,7 @@ Options:
 | `LSM_BUILD_FUZZERS` | `ON` | Build the fuzz targets with a standalone driver (any compiler; runs in ctest) |
 | `LSM_LIBFUZZER` | `OFF` | Also build libFuzzer binaries of the fuzz targets (clang) |
 | `LSM_BUILD_BENCHMARKS` | `ON` | Build `bench/lsm_bench` (B-01…B-03) |
+| `LSM_BUILD_TOOLS` | `ON` | Build `lsm_cli`, `lsm_crashtest` and `lsm_soak` (`tools/`) |
 | `LSM_COVERAGE` | `OFF` | Instrument for coverage: `llvm-cov` with clang, `gcov` with GCC |
 | `LSM_MULL` | `OFF` | Instrument the core library for Mull (clang); set `LSM_MULL_PLUGIN` to the Mull IR frontend |
 | `LSM_SANITIZE` | empty | Sanitizers to enable, e.g. `address,undefined` or `thread` (GCC/Clang) |
@@ -77,6 +80,65 @@ Options:
 
 On Linux, sanitizer runs may need address-space randomization turned off:
 `setarch "$(uname -m)" -R ctest --test-dir build`.
+
+## Testing in a real environment
+
+The unit tests run mostly on an in-memory file system, which makes their
+crash and fault loops exhaustive. The programs in [tools/](tools/) run the
+engine on the real file system, in real processes. They work the same on
+Windows and Linux, and are built into `build/tools/`.
+
+**Use it by hand** with `lsm_cli`. Give it a command, or none for an
+interactive shell:
+
+```sh
+lsm_cli C:/data/mydb put city Kyiv
+lsm_cli C:/data/mydb get city
+lsm_cli C:/data/mydb              # interactive: put, get, del, scan, count,
+                                  # stats, flush, compact, check, help, quit
+```
+
+**Kill a writer at random moments** with `lsm_crashtest`:
+
+```sh
+lsm_crashtest loop --rounds=200             # kill after 20-1000 ms, 200 times
+lsm_crashtest loop --rounds=50 --sync       # with fsync after every write
+```
+
+Each round starts a writer process. The writer runs puts and deletes with
+small MemTables, so flushes and compactions run all the time, and records
+every operation that returned OK. The loop kills the writer hard
+(`TerminateProcess` on Windows, `SIGKILL` on Linux), reopens the database,
+and checks it:
+
+- every acknowledged write is there, plus at most the one in flight;
+- nothing else is there;
+- `Get` agrees for every key, and `CheckInvariants` passes.
+
+A kill can land anywhere: in recovery, in a write, a flush, a compaction or
+a manifest update. If a round fails, the directory is kept, and you can
+inspect it with `lsm_cli DIR/db` or re-run `lsm_crashtest check`.
+
+**Run a long workload** with `lsm_soak`. It runs random puts, deletes, gets
+and scans on disk, compares every result with a `std::map`, and reopens the
+engine regularly:
+
+```sh
+lsm_soak --seconds=3600 --keys=200000       # an hour; prints progress every 10 s
+```
+
+Watch the printed throughput and directory size. A run that slows down or
+keeps growing points to a leak of files or memory.
+
+**Power cuts.** A killed process cannot lose data that the OS already holds;
+only a power cut can. To test one, use a virtual machine:
+
+1. Inside the VM, start a writer: `lsm_crashtest write --dir=/data/pc --start=0 --sync`.
+   It fsyncs every write, then fsyncs a line for it in `/data/pc/acks.txt`.
+2. After a few seconds, turn the VM off hard (Hyper-V "Turn Off", VirtualBox
+   "Power off"; not a shutdown).
+3. Boot the VM and run `lsm_crashtest check --dir=/data/pc`. It reads the
+   count from `acks.txt` and fails if any acknowledged write was lost.
 
 ## Fuzzing
 
