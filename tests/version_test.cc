@@ -165,6 +165,22 @@ TEST(VersionEditTest, NewFileWithKeyShorterThanTagIsCorruption) {
   EXPECT_TRUE(decoded.DecodeFrom(Encode(edit)).is_corruption());
 }
 
+// Keys of an empty user key are just the tag; one byte less is corrupt.
+TEST(VersionEditTest, NewFileKeysOfTheTagSizeAreAccepted) {
+  FileMetaData m = Meta(4, "", "");
+  VersionEdit edit;
+  edit.AddFile(0, m);
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  ASSERT_EQ(decoded.new_files.size(), 1u);
+  EXPECT_EQ(decoded.new_files[0].second.smallest, m.smallest);
+  EXPECT_EQ(decoded.new_files[0].second.largest, m.largest);
+  m.largest.pop_back();
+  VersionEdit short_largest;
+  short_largest.AddFile(0, m);
+  EXPECT_TRUE(decoded.DecodeFrom(Encode(short_largest)).is_corruption());
+}
+
 // ============================================================= VersionSet
 
 class VersionSetTest : public ::testing::Test {
@@ -341,6 +357,41 @@ TEST_F(VersionSetTest, OverlappingLevel1FilesAreRejected) {
   auto recovered = NewSet();
   ASSERT_OK(recovered->Recover());
   EXPECT_EQ(recovered->current()->NumFiles(1), 1u);
+}
+
+// The edits of one session are appended to one manifest.
+TEST_F(VersionSetTest, EditsOfOneSessionShareAManifest) {
+  auto set = CreateAndRecover();
+  VersionEdit e1;
+  e1.AddFile(0, Table(5, {PutEntry("a", 1, "v")}));
+  ASSERT_OK(set->LogAndApply(&e1));
+  VersionEdit e2;
+  e2.AddFile(0, Table(6, {PutEntry("b", 2, "v")}));
+  ASSERT_OK(set->LogAndApply(&e2));
+  int manifests = 0;
+  for (const auto& name : test::ListDir(env_.get(), kDb)) {
+    manifests += name.starts_with("MANIFEST-") ? 1 : 0;
+  }
+  EXPECT_EQ(manifests, 2);  // CreateNew's and this session's
+}
+
+// A file number named by an applied edit is not handed out again.
+TEST_F(VersionSetTest, NumbersOfAppliedFilesAreNotReused) {
+  auto set = CreateAndRecover();
+  VersionEdit edit;
+  edit.AddFile(0, Table(9, {PutEntry("a", 1, "v")}));
+  ASSERT_OK(set->LogAndApply(&edit));
+  EXPECT_GT(set->NewFileNumber().value, 9u);
+}
+
+// After recovery, file numbers go on from the manifest's next file number.
+TEST_F(VersionSetTest, RecoveryContinuesAtTheNextFileNumber) {
+  VersionEdit header = Header();
+  header.next_file_number = FileNumber(7);
+  WriteManifest({header});
+  auto set = NewSet();
+  ASSERT_OK(set->Recover());
+  EXPECT_EQ(set->NewFileNumber(), FileNumber(7));
 }
 
 TEST_F(VersionSetTest, DeletingAFileThatIsNotLiveIsRejected) {
@@ -573,6 +624,35 @@ TEST_F(VersionTest, CheckInvariantsFindsOverlapsAndBadOrder) {
     v.files[0] = {a_m, k_z};  // oldest first
     EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption());
   }
+}
+
+TEST_F(VersionTest, CheckInvariantsFindsAnInvertedKeyRange) {
+  FileMetaData meta = Table(2, {PutEntry("a", 1, "v"), PutEntry("m", 1, "v")});
+  std::swap(meta.smallest, meta.largest);
+  for (int level = 0; level < kNumLevels; ++level) {
+    Version v;
+    v.files[level] = {Open(meta)};
+    EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption()) << level;
+  }
+}
+
+// Two Level-1 files that share a user key overlap, even at their ends.
+TEST_F(VersionTest, Level1FilesSharingAUserKeyOverlap) {
+  const auto a_m = Open(Table(2, {PutEntry("a", 1, "v"), PutEntry("m", 2, "v")}));
+  const auto m_z = Open(Table(3, {PutEntry("m", 1, "v"), PutEntry("z", 1, "v")}));
+  Version v;
+  v.files[1] = {a_m, m_z};
+  EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption());
+}
+
+TEST_F(VersionTest, FailedOpenLeavesNoTableFile) {
+  const FileMetaData meta = Table(5, {PutEntry("a", 1, "v")});
+  auto f = Open(meta);
+  FileMetaData missing = meta;
+  missing.number = FileNumber(9);
+  EXPECT_TRUE(TableFile::Open(env_.get(), kDb, TableOpts(), nullptr, missing, &f)
+                  .is_corruption());
+  EXPECT_EQ(f, nullptr);
 }
 
 TEST_F(VersionTest, TableFileIsDeletedOnlyWhenObsoleteAndUnreferenced) {

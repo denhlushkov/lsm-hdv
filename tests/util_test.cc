@@ -1,7 +1,8 @@
 // Tests for util/: binary coding, CRC32, MurmurHash3, Status, comparators,
-// internal keys and file names.
+// the PRNG, internal keys and file names.
 #include <cstring>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "util/coding.h"
 #include "util/crc32.h"
 #include "util/hash.h"
+#include "util/random.h"
 
 namespace lsm {
 namespace {
@@ -30,6 +32,14 @@ TEST(CodingTest, Fixed32And64AreLittleEndian) {
   EXPECT_EQ(std::memcmp(s.data(), expected, sizeof(expected)), 0);
   EXPECT_EQ(DecodeFixed32(s.data()), 0x04030201u);
   EXPECT_EQ(DecodeFixed64(s.data() + 4), 0x0807060504030201ull);
+}
+
+TEST(CodingTest, EncodeFixed64WritesEightBytes) {
+  char buf[9];
+  std::memset(buf, 'x', sizeof(buf));
+  EncodeFixed64(buf, 0x0807060504030201ull);
+  EXPECT_EQ(DecodeFixed64(buf), 0x0807060504030201ull);
+  EXPECT_EQ(buf[8], 'x');
 }
 
 TEST(CodingTest, VarintKnownAnswers) {
@@ -283,6 +293,50 @@ TEST(ComparatorTest, BytewiseIsUnsignedLexicographic) {
   EXPECT_LT(cmp->Compare(std::string(1, '\x01'), std::string(1, '\xff')), 0);
 }
 
+// Keys are views: whatever follows a view in memory is not part of it.
+TEST(ComparatorTest, ComparesOnlyTheBytesOfTheViews) {
+  const Comparator* cmp = BytewiseComparator();
+  const std::string_view ab = std::string_view("abz").substr(0, 2);
+  const std::string_view ab0("ab\0", 3);
+  EXPECT_LT(cmp->Compare(ab, ab0), 0);
+  EXPECT_GT(cmp->Compare(ab0, ab), 0);
+  EXPECT_GT(cmp->Compare("abc", "ab"), 0);  // the longer key sorts last
+}
+
+// ---------------------------------------------------------------- random
+
+// xorshift64* (util/random.h): the first outputs for seed 1.
+TEST(RandomTest, KnownAnswers) {
+  Random rnd(1);
+  EXPECT_EQ(rnd.Next(), 0x47e4ce4b896cdd1dull);
+  EXPECT_EQ(rnd.Next(), 0xabcfa6a8e079651dull);
+  EXPECT_EQ(rnd.Next(), 0xb9d10d8feb731f57ull);
+}
+
+// Seed 0 would make xorshift return 0 forever; it is replaced.
+TEST(RandomTest, SeedZeroGivesARealSequence) {
+  Random rnd(0);
+  std::set<uint64_t> seen;
+  for (int i = 0; i < 10; ++i) {
+    seen.insert(rnd.Next());
+  }
+  EXPECT_EQ(seen.size(), 10u);
+}
+
+TEST(RandomTest, UniformAndOneInHaveTheirRates) {
+  Random rnd(301);
+  std::vector<int> counts(10, 0);
+  int ones = 0;
+  for (int i = 0; i < 40000; ++i) {
+    ++counts[rnd.Uniform(10)];
+    ones += rnd.OneIn(4) ? 1 : 0;
+  }
+  for (int c : counts) {
+    EXPECT_NEAR(c, 4000, 400);
+  }
+  EXPECT_NEAR(ones, 10000, 500);
+}
+
 TEST(InternalKeyTest, TagKnownAnswer) {
   // fixed64(seq << 8 | type), little-endian.
   const std::string ikey = MakeInternalKey("k", 0x010203, kTypeDeletion);
@@ -422,6 +476,14 @@ TEST(FileNameTest, ParsesEveryKind) {
     EXPECT_EQ(number, FileNumber(c.number)) << c.name;
     EXPECT_EQ(type, c.type) << c.name;
   }
+}
+
+TEST(FileNameTest, LargestNumberIsParsed) {
+  FileNumber number;
+  FileType type;
+  ASSERT_TRUE(ParseFileName("18446744073709551615.log", &number, &type));
+  EXPECT_EQ(number, FileNumber(UINT64_MAX));
+  EXPECT_FALSE(ParseFileName("18446744073709551616.log", &number, &type));
 }
 
 TEST(FileNameTest, RejectsForeignNames) {
