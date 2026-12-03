@@ -5,7 +5,8 @@
 // contract test that runs against the real and the in-memory file system):
 //  * A missing file or directory is reported as NotFound by every
 //    operation: opening for reading, RemoveFile, GetFileSize, RenameFile
-//    (missing source), GetChildren (missing directory), LockFile.
+//    (missing source or target directory), GetChildren (missing
+//    directory), LockFile.
 //  * Files are created only inside an existing directory: NewWritableFile
 //    and NewAppendableFile return NotFound if the parent directory does not
 //    exist. They never create directories; CreateDir does (with parents).

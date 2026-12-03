@@ -53,7 +53,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-ctest runs 394 tests: 370 GoogleTest cases (`lsm_tests`), 17 RapidCheck
+ctest runs 474 tests: 450 GoogleTest cases (`lsm_tests`), 17 RapidCheck
 properties (`lsm_property_tests`), a smoke run of each of the 5 fuzz
 targets, and short runs of the crash and soak tools on the real file system
 (see below). To replay a failing property, pass the seed that RapidCheck
@@ -74,7 +74,7 @@ Options:
 | `LSM_BUILD_BENCHMARKS` | `ON` | Build `bench/lsm_bench` (B-01…B-03) |
 | `LSM_BUILD_TOOLS` | `ON` | Build `lsm_cli`, `lsm_crashtest` and `lsm_soak` (`tools/`) |
 | `LSM_COVERAGE` | `OFF` | Instrument for coverage: `llvm-cov` with clang, `gcov` with GCC |
-| `LSM_MULL` | `OFF` | Instrument the core library for Mull (clang); set `LSM_MULL_PLUGIN` to the Mull IR frontend |
+| `LSM_MULL` | `OFF` | Mutation testing of the core library with Mull (clang); set `LSM_MULL_PLUGIN` to the Mull IR frontend |
 | `LSM_SANITIZE` | empty | Sanitizers to enable, e.g. `address,undefined` or `thread` (GCC/Clang) |
 | `LSM_WERROR` | `OFF` | Treat warnings as errors |
 
@@ -166,7 +166,10 @@ a failing input as `fuzz-crash-input`.
   `src/`, writes an HTML report to `build/coverage-html`, and fails below
   92 % of lines or 90 % of branches.
 - **Mutation testing (G-02):** see [mull.yml](mull.yml) and the `mutation`
-  job in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+  jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml): one per
+  module, each mutating only that module and running only its unit tests.
+  Results are in [docs/DESIGN.md](docs/DESIGN.md), section 9.5; every
+  mutant that survived is triaged in section 9.9.
 - **Benchmarks:** `build/bench/lsm_bench [--num=N] [--value_size=B]
   [--reads=R] [--dir=PATH] [--mem]` in a Release build.
 
