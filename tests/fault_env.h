@@ -4,7 +4,8 @@
 //    opening files, reads on both kinds of file, Append (also as a partial
 //    write on a full disk), Flush, Sync, Close, and the directory
 //    operations. Every failable call is counted, so a test can fail call k
-//    for k = 1, 2, ... until a run completes without a fault.
+//    for k = 1, 2, ... until a run completes without a fault. A read hook
+//    can hold a read, e.g. to keep a compaction from finishing.
 //  * PowerCutEnv wraps another Env and remembers what a power cut would
 //    leave: each file's contents at its last Sync, and each directory's
 //    entries at its last SyncDir. DurableImage() is that state; a test
@@ -13,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -86,6 +88,11 @@ class FaultInjectionEnv final : public Env {
   void SetWriteBudget(int64_t bytes) { write_budget_.store(bytes); }
   // RandomAccessFile::Read returns only half of the requested bytes.
   void SetShortReads(bool on) { short_reads_.store(on); }
+  // Called with the file name and offset before every RandomAccessFile
+  // read; it may block, e.g. to hold a compaction. Set before use.
+  void SetReadHook(std::function<void(const std::string&, uint64_t)> hook) {
+    read_hook_ = std::move(hook);
+  }
   // Only files whose name ends with this suffix are affected ("" = all).
   void SetFaultSuffix(std::string suffix) {
     std::lock_guard<std::mutex> l(mu_);
@@ -191,6 +198,7 @@ class FaultInjectionEnv final : public Env {
   std::atomic<bool> short_reads_{false};
   std::atomic<uint64_t> sync_calls_{0};
   std::atomic<uint64_t> random_reads_{0};
+  std::function<void(const std::string&, uint64_t)> read_hook_;
 };
 
 class FaultySequentialFile final : public SequentialFile {
@@ -225,6 +233,9 @@ class FaultyRandomAccessFile final : public RandomAccessFile {
   Status Read(uint64_t offset, size_t n, std::string_view* result,
               char* scratch) const override {
     env_->random_reads_.fetch_add(1);
+    if (env_->read_hook_) {
+      env_->read_hook_(fname_, offset);
+    }
     Status s = env_->MaybeFail(FaultOp::kRead, fname_);
     if (!s.ok()) {
       *result = {};
