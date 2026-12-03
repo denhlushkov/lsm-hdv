@@ -66,6 +66,8 @@ class FileLock {
   virtual ~FileLock() = default;
 };
 
+// A call that fails leaves its output empty: no file or lock object, an
+// empty list of children.
 class Env {
  public:
   virtual ~Env() = default;
@@ -95,6 +97,7 @@ class Env {
   virtual Status RenameFile(const std::string& src,
                             const std::string& target) = 0;
   // Makes the entries of a directory (creations, renames, removals) durable.
+  // "" is the current directory.
   virtual Status SyncDir(const std::string& dirname) = 0;
 
   // Takes an exclusive lock on fname (creating it). A second lock on the
@@ -112,6 +115,7 @@ std::string DirName(const std::string& path);
 // Helpers.
 Status WriteStringToFile(Env* env, std::string_view data,
                          const std::string& fname, bool sync = false);
+// Replaces *data by the contents of fname.
 Status ReadFileToString(Env* env, const std::string& fname, std::string* data);
 
 }  // namespace lsm

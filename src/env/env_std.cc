@@ -297,6 +297,12 @@ class StdEnv final : public Env {
     if (!fs::exists(fs::path(src), ec)) {
       return Status::NotFound(src);
     }
+    // libstdc++ on Windows (GCC 15) reports every failed rename as EIO, so
+    // a missing target directory is checked here, as MemEnv does.
+    const fs::path parent = fs::path(target).parent_path();
+    if (!parent.empty() && !fs::is_directory(parent, ec)) {
+      return Status::NotFound(target);
+    }
     fs::rename(fs::path(src), fs::path(target), ec);
     if (ec) {
       return FsError(src, ec);
@@ -307,9 +313,10 @@ class StdEnv final : public Env {
   Status SyncDir(const std::string& dirname) override {
 #if defined(_WIN32)
     // NTFS journals directory metadata; there is no portable directory
-    // fsync through the C runtime, so only existence is checked.
+    // fsync through the C runtime, so only existence is checked. "" is the
+    // current directory, as below.
     std::error_code ec;
-    if (!fs::is_directory(fs::path(dirname), ec)) {
+    if (!fs::is_directory(fs::path(dirname.empty() ? "." : dirname), ec)) {
       return Status::NotFound(dirname);
     }
     return Status::OK();

@@ -114,7 +114,8 @@ bool BlockInRange(const BlockHandle& handle, uint64_t data_limit);
 // Reads the block identified by handle into *contents (reusing its memory)
 // and verifies its trailer CRC if verify_checksum. data_limit is the end of
 // the block area (file size minus footer); handles pointing outside of it
-// are rejected (Corruption) before anything is allocated.
+// are rejected (Corruption) before anything is allocated. On an error
+// *contents is empty.
 Status ReadBlock(const RandomAccessFile* file, uint64_t data_limit,
                  const BlockHandle& handle, bool verify_checksum,
                  std::string* contents);

@@ -204,7 +204,7 @@ Status VersionSet::Recover() {
   }
   FileNumber manifest_number;
   FileType type;
-  if (current.empty() || current.back() != '\n' ||
+  if (!current.ends_with('\n') ||
       !ParseFileName(std::string_view(current).substr(0, current.size() - 1),
                      &manifest_number, &type) ||
       type != FileType::kManifestFile) {

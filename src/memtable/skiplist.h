@@ -24,7 +24,9 @@ inline constexpr int kSkipListMaxHeight = 16;
 inline constexpr uint64_t kSkipListBranching = 4;  // p = 1 / 4
 
 // Draws a node height from the geometric distribution described above.
-inline int RandomSkipListHeight(Random* rnd) {
+// Rng is Random, or a stub with OneIn() in tests.
+template <class Rng>
+int RandomSkipListHeight(Rng* rnd) {
   int height = 1;
   while (height < kSkipListMaxHeight && rnd->OneIn(kSkipListBranching)) {
     ++height;

@@ -183,6 +183,12 @@ TEST_P(EnvContractTest, RenameReplacesAnExistingTarget) {
   EXPECT_EQ(test::ListDir(env_, dir_), std::vector<std::string>{"dst"});
 }
 
+TEST_P(EnvContractTest, RenameIntoAMissingDirectoryIsNotFound) {
+  ASSERT_OK(WriteStringToFile(env_, "payload", Path("a")));
+  EXPECT_TRUE(env_->RenameFile(Path("a"), Path("nodir/a")).is_not_found());
+  EXPECT_TRUE(env_->FileExists(Path("a")));
+}
+
 TEST_P(EnvContractTest, WritesAfterCloseAreIOErrors) {
   std::unique_ptr<WritableFile> w;
   ASSERT_OK(env_->NewWritableFile(Path("closed"), &w));

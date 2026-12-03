@@ -189,13 +189,14 @@ class MemEnv final : public Env {
 
   Status CreateDir(const std::string& dirname) override {
     std::lock_guard<std::mutex> lock(mu_);
-    std::string d = dirname;
-    while (!d.empty()) {
+    // Like the real file system, a file in the path creates nothing.
+    for (std::string d = dirname; !d.empty(); d = DirName(d)) {
       if (files_.count(d) > 0) {
         return Status::IOError(d + ": is a file");
       }
+    }
+    for (std::string d = dirname; !d.empty(); d = DirName(d)) {
       dirs_.insert(d);
-      d = DirName(d);
     }
     return Status::OK();
   }
@@ -219,6 +220,9 @@ class MemEnv final : public Env {
     }
     if (!DirExistsLocked(DirName(target))) {
       return Status::NotFound(target);
+    }
+    if (dirs_.count(target) > 0) {
+      return Status::IOError(target + ": is a directory");
     }
     auto file = it->second;
     files_.erase(it);

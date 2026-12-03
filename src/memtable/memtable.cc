@@ -75,6 +75,7 @@ Status MemTable::Add(SequenceNumber seq, ValueType type, std::string_view key,
   if (!value.empty()) {
     std::memcpy(p, value.data(), value.size());
   }
+  assert(p + value.size() == buf + encoded_len);  // the record fills its space
   if (!index_.Insert(buf)) {
     // The arena bytes are wasted, which is harmless.
     return Status::InvalidArgument("duplicate memtable entry");
