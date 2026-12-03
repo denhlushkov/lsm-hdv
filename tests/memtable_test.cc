@@ -186,6 +186,19 @@ TEST_F(MemTableIteratorTest, SeekForPrevFindsLastSmallerOrEqual) {
   EXPECT_EQ(iter->value(), "b1");
 }
 
+// The iterator encodes every seek target into one reused buffer.
+TEST_F(MemTableIteratorTest, EachSeekUsesOnlyItsOwnTarget) {
+  auto iter = mem_->NewIterator();
+  iter->Seek(MakeInternalKey("c", kMaxSequenceNumber, kValueTypeForSeek));
+  ASSERT_TRUE(iter->Valid());
+  iter->Seek(MakeInternalKey("a", kMaxSequenceNumber, kValueTypeForSeek));
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->value(), "a2");
+  iter->SeekForPrev(MakeInternalKey("b", 2, kTypeValue));  // after b@3
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->value(), "b3");
+}
+
 TEST_F(MemTableTest, IteratorKeepsMemTableAlive) {
   ASSERT_OK(mem_->Put(1, "k", "v"));
   auto iter = mem_->NewIterator();
@@ -209,6 +222,13 @@ TEST_F(MemTableTest, MemoryUsageDrivesFlushPolicy) {
   // of writes, not before the buffer could hold them.
   EXPECT_GT(seq, kWriteBuffer / 200);
   EXPECT_GE(mem_->ApproximateMemoryUsage(), kWriteBuffer);
+}
+
+TEST_F(MemTableTest, FlushIsDueExactlyAtTheWriteBufferSize) {
+  ASSERT_OK(mem_->Put(1, "k", "v"));
+  const size_t usage = mem_->ApproximateMemoryUsage();
+  EXPECT_TRUE(mem_->ShouldFlush(usage));
+  EXPECT_FALSE(mem_->ShouldFlush(usage + 1));
 }
 
 // ----------------------------------------------------- argument checking
@@ -274,6 +294,13 @@ TEST_F(MemTableTest, OversizedValueAloneIsRejected) {
   const std::string huge(kMaxValueSize + 1, 'v');
   EXPECT_TRUE(mem_->Put(1, "k", huge).is_invalid_argument());
   EXPECT_TRUE(mem_->Empty());
+}
+
+TEST_F(MemTableTest, ValueAtLimitIsAccepted) {
+  ASSERT_OK(mem_->Put(1, "k", std::string(kMaxValueSize, 'v')));
+  std::string value;
+  ASSERT_EQ(mem_->Get(LookupKey("k", 1), &value), LookupResult::kFound);
+  EXPECT_EQ(value.size(), kMaxValueSize);
 }
 
 // ------------------------------------------- D-01 at MemTable level

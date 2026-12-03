@@ -484,6 +484,17 @@ TEST_F(WalTest, ZerosFollowedByDataAreCorruption) {
   EXPECT_TRUE(read.status.is_corruption()) << read.status;
 }
 
+// The reader checks a zero tail in 32 KiB chunks: data after full chunks of
+// zeros is found too.
+TEST_F(WalTest, ZerosLongerThanAReadChunkFollowedByDataAreCorruption) {
+  OpenWriter();
+  ASSERT_OK(writer_->AddPut("a", "1"));
+  Overwrite(Contents() + std::string(wal::kHeaderSize + 64 * 1024, '\0') + "x");
+  const ReadResult read = ReadLog();
+  EXPECT_EQ(read.records.size(), 1u);
+  EXPECT_TRUE(read.status.is_corruption()) << read.status;
+}
+
 // ------------------------------------------------ failed file calls
 
 TEST_F(WalTest, EveryFailedReadIsReportedAsIOError) {

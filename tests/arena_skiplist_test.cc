@@ -72,6 +72,24 @@ TEST(ArenaTest, LargeAllocationsGetDedicatedBlocks) {
   EXPECT_LT(arena.MemoryUsage() - before, 100000u + Arena::kBlockSize);
 }
 
+// Small allocations, up to a quarter block, share a block, and an allocation
+// that uses up the rest of a block takes no new memory.
+TEST(ArenaTest, AllocationsFillTheCurrentBlock) {
+  Arena arena;
+  arena.Allocate(Arena::kBlockSize / 4);
+  const size_t one_block = arena.MemoryUsage();
+  arena.Allocate(Arena::kBlockSize / 4);
+  arena.Allocate(Arena::kBlockSize / 2);
+  EXPECT_EQ(arena.MemoryUsage(), one_block);
+
+  Arena aligned;
+  for (int i = 0; i < 100; ++i) {
+    aligned.AllocateAligned(16);
+  }
+  aligned.AllocateAligned(Arena::kBlockSize - 100 * 16);
+  EXPECT_EQ(aligned.MemoryUsage(), one_block);
+}
+
 // --------------------------------------------------------------- SkipList
 
 TEST(SkipListTest, EmptyList) {
@@ -190,6 +208,26 @@ TEST(SkipListTest, HeightDistributionIsGeometric) {
     const double sigma = std::sqrt(expected * (1 - expected) / kSamples);
     EXPECT_NEAR(observed, expected, 5 * sigma + 1e-4) << "height " << h;
   }
+}
+
+// Heights stop at kSkipListMaxHeight even if every draw says "taller".
+TEST(SkipListTest, HeightIsCappedAtTheMaximum) {
+  struct AlwaysTaller {
+    bool OneIn(uint64_t) { return true; }
+  } rnd;
+  EXPECT_EQ(RandomSkipListHeight(&rnd), kSkipListMaxHeight);
+}
+
+// A node of height h holds the key and h links: about 20 bytes per key at
+// p = 1/4 with 16-byte alignment, not more.
+TEST(SkipListTest, NodesHoldOnlyTheirOwnLinks) {
+  constexpr Key kKeys = 10000;
+  Arena arena;
+  IntSkipList list(IntComparator(), &arena);
+  for (Key k = 0; k < kKeys; ++k) {
+    ASSERT_TRUE(list.Insert(k));
+  }
+  EXPECT_LT(arena.MemoryUsage(), kKeys * 28);
 }
 
 TEST(SkipListTest, MaxHeightGrowsLogarithmically) {
