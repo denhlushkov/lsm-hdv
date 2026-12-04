@@ -1,0 +1,674 @@
+// VersionEdit (the manifest record), VersionSet (the manifest and CURRENT)
+// and Version (lookups and invariants of the live file set).
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "db/filename.h"
+#include "db/version_edit.h"
+#include "db/version_set.h"
+#include "fault_env.h"
+#include "table_fixtures.h"
+#include "test_util.h"
+#include "wal/log_writer.h"
+
+namespace lsm {
+namespace {
+
+using test::DeleteEntry;
+using test::PutEntry;
+
+FileMetaData Meta(uint64_t number, const std::string& smallest,
+                  const std::string& largest) {
+  FileMetaData m;
+  m.number = FileNumber(number);
+  m.file_size = 1000;
+  m.num_entries = 2;
+  m.smallest = MakeInternalKey(smallest, 9, kTypeValue);
+  m.largest = MakeInternalKey(largest, 1, kTypeDeletion);
+  return m;
+}
+
+std::string Encode(const VersionEdit& edit) {
+  std::string out;
+  edit.EncodeTo(&out);
+  return out;
+}
+
+// ============================================================ VersionEdit
+
+TEST(VersionEditTest, EmptyEditEncodesToNothing) {
+  EXPECT_EQ(Encode(VersionEdit()), "");
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(""));
+  EXPECT_FALSE(decoded.log_number.has_value());
+}
+
+// Design doc 9.2: varint32 tag, then the value.
+TEST(VersionEditTest, KnownAnswerForCounters) {
+  VersionEdit edit;
+  edit.log_number = FileNumber(7);
+  edit.next_file_number = FileNumber(300);
+  edit.last_sequence = 5;
+  EXPECT_EQ(Encode(edit), std::string("\x02\x07" "\x03\xac\x02" "\x04\x05", 7));
+}
+
+TEST(VersionEditTest, KnownAnswerForFiles) {
+  VersionEdit edit;
+  edit.DeleteFile(0, FileNumber(3));
+  FileMetaData m;
+  m.number = FileNumber(4);
+  m.file_size = 1000;
+  m.num_entries = 2;
+  m.smallest = MakeInternalKey("a", 1, kTypeValue);
+  m.largest = MakeInternalKey("b", 2, kTypeValue);
+  edit.AddFile(1, m);
+  const std::string expected = std::string("\x05\x00\x03", 3) +
+                               std::string("\x06\x01\x04\xe8\x07\x02", 6) +
+                               "\x09" + m.smallest + "\x09" + m.largest;
+  EXPECT_EQ(Encode(edit), expected);
+}
+
+TEST(VersionEditTest, RoundTripsEveryField) {
+  VersionEdit edit;
+  edit.comparator_name = "lsm.BytewiseComparator";
+  edit.log_number = FileNumber(12);
+  edit.next_file_number = FileNumber(1ull << 40);
+  edit.last_sequence = kMaxSequenceNumber;
+  edit.DeleteFile(0, FileNumber(4));
+  edit.DeleteFile(1, FileNumber(5));
+  edit.AddFile(0, Meta(20, "", "zz"));  // empty user key
+  edit.AddFile(1, Meta(21, std::string(300, 'k'), std::string(300, 'l')));
+
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  EXPECT_EQ(decoded.comparator_name, edit.comparator_name);
+  EXPECT_EQ(decoded.log_number, edit.log_number);
+  EXPECT_EQ(decoded.next_file_number, edit.next_file_number);
+  EXPECT_EQ(decoded.last_sequence, edit.last_sequence);
+  EXPECT_EQ(decoded.deleted_files, edit.deleted_files);
+  ASSERT_EQ(decoded.new_files.size(), 2u);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto& [level, meta] = decoded.new_files[i];
+    EXPECT_EQ(level, edit.new_files[i].first);
+    EXPECT_EQ(meta.number, edit.new_files[i].second.number);
+    EXPECT_EQ(meta.file_size, edit.new_files[i].second.file_size);
+    EXPECT_EQ(meta.num_entries, edit.new_files[i].second.num_entries);
+    EXPECT_EQ(meta.smallest, edit.new_files[i].second.smallest);
+    EXPECT_EQ(meta.largest, edit.new_files[i].second.largest);
+  }
+  EXPECT_EQ(Encode(decoded), Encode(edit));
+}
+
+TEST(VersionEditTest, DecodeReplacesPreviousContents) {
+  VersionEdit edit;
+  edit.log_number = FileNumber(3);
+  edit.AddFile(0, Meta(4, "a", "b"));
+  VersionEdit other;
+  other.last_sequence = 9;
+  ASSERT_OK(edit.DecodeFrom(Encode(other)));
+  EXPECT_FALSE(edit.log_number.has_value());
+  EXPECT_TRUE(edit.new_files.empty());
+  EXPECT_EQ(edit.last_sequence, 9u);
+}
+
+// A prefix that ends inside a field is Corruption; one that ends at a field
+// boundary is the shorter edit.
+TEST(VersionEditTest, EveryPrefixIsCorruptionOrAShorterEdit) {
+  VersionEdit edit;
+  edit.comparator_name = "cmp";
+  edit.log_number = FileNumber(200);
+  edit.DeleteFile(1, FileNumber(9));
+  edit.AddFile(0, Meta(10, "abc", "abd"));
+  const std::string full = Encode(edit);
+  int boundaries = 0;
+  for (size_t n = 0; n < full.size(); ++n) {
+    VersionEdit decoded;
+    const Status s = decoded.DecodeFrom(full.substr(0, n));
+    if (s.ok()) {
+      EXPECT_EQ(Encode(decoded), full.substr(0, n)) << n;
+      ++boundaries;
+    } else {
+      EXPECT_TRUE(s.is_corruption()) << n << ": " << s.to_string();
+    }
+  }
+  EXPECT_EQ(boundaries, 4);  // empty, and after each of the first 3 fields
+}
+
+TEST(VersionEditTest, UnknownTagIsCorruption) {
+  VersionEdit decoded;
+  for (const std::string& input :
+       {std::string("\x00", 1), std::string("\x07\x01"),
+        std::string("\x80\x80\x80\x80\x10")}) {
+    EXPECT_TRUE(decoded.DecodeFrom(input).is_corruption());
+  }
+}
+
+TEST(VersionEditTest, LevelOutOfRangeIsCorruption) {
+  VersionEdit decoded;
+  EXPECT_TRUE(decoded.DecodeFrom(std::string("\x05\x02\x01")).is_corruption());
+  VersionEdit edit;
+  edit.AddFile(1, Meta(4, "a", "b"));
+  std::string encoded = Encode(edit);
+  encoded[1] = 2;  // the level byte of the new file
+  EXPECT_TRUE(decoded.DecodeFrom(encoded).is_corruption());
+}
+
+TEST(VersionEditTest, NewFileWithKeyShorterThanTagIsCorruption) {
+  VersionEdit edit;
+  FileMetaData m = Meta(4, "a", "b");
+  m.smallest = "abc";  // 3 bytes: no room for the 8-byte tag
+  edit.AddFile(0, m);
+  VersionEdit decoded;
+  EXPECT_TRUE(decoded.DecodeFrom(Encode(edit)).is_corruption());
+}
+
+// Keys of an empty user key are just the tag; one byte less is corrupt.
+TEST(VersionEditTest, NewFileKeysOfTheTagSizeAreAccepted) {
+  FileMetaData m = Meta(4, "", "");
+  VersionEdit edit;
+  edit.AddFile(0, m);
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  ASSERT_EQ(decoded.new_files.size(), 1u);
+  EXPECT_EQ(decoded.new_files[0].second.smallest, m.smallest);
+  EXPECT_EQ(decoded.new_files[0].second.largest, m.largest);
+  m.largest.pop_back();
+  VersionEdit short_largest;
+  short_largest.AddFile(0, m);
+  EXPECT_TRUE(decoded.DecodeFrom(Encode(short_largest)).is_corruption());
+}
+
+// ============================================================= VersionSet
+
+class VersionSetTest : public ::testing::Test {
+ protected:
+  static constexpr const char* kDb = "/db";
+
+  VersionSetTest() : env_(NewMemEnv()), icmp_(BytewiseComparator()) {
+    options_.env = env_.get();
+    EXPECT_OK(env_->CreateDir(kDb));
+  }
+
+  std::unique_ptr<VersionSet> NewSet(Env* env = nullptr) {
+    return std::make_unique<VersionSet>(kDb, env ? env : env_.get(), options_,
+                                        &icmp_, nullptr);
+  }
+  // A new database, recovered.
+  std::unique_ptr<VersionSet> CreateAndRecover() {
+    auto set = NewSet();
+    EXPECT_OK(set->CreateNew());
+    EXPECT_OK(set->Recover());
+    return set;
+  }
+  TableOptions TableOpts() const {
+    return TableOptions::ForEngine(options_, &icmp_);
+  }
+  FileMetaData Table(uint64_t number,
+                     const std::vector<test::InternalEntry>& entries) {
+    return test::BuildInternalTable(env_.get(), kDb, TableOpts(), number,
+                                    entries);
+  }
+  std::string Read(const std::string& fname) {
+    std::string contents;
+    EXPECT_OK(ReadFileToString(env_.get(), fname, &contents));
+    return contents;
+  }
+  void Write(const std::string& fname, const std::string& contents) {
+    ASSERT_OK(WriteStringToFile(env_.get(), contents, fname, true));
+  }
+  // A manifest made of the given records, named by CURRENT.
+  void WriteManifest(const std::vector<VersionEdit>& edits) {
+    std::unique_ptr<WritableFile> file;
+    ASSERT_OK(env_->NewWritableFile(ManifestFileName(kDb, FileNumber(1)), &file));
+    wal::Writer writer(file.get());
+    for (const auto& e : edits) {
+      ASSERT_OK(writer.AddPut("", Encode(e)));
+    }
+    ASSERT_OK(file->Close());
+    Write(CurrentFileName(kDb), "MANIFEST-000001\n");
+  }
+  VersionEdit Header() const {
+    VersionEdit e;
+    e.comparator_name = BytewiseComparator()->Name();
+    e.log_number = FileNumber(0);
+    e.next_file_number = FileNumber(2);
+    e.last_sequence = 0;
+    return e;
+  }
+
+  std::unique_ptr<Env> env_;
+  InternalKeyComparator icmp_;
+  Options options_;
+};
+
+TEST_F(VersionSetTest, CreateNewWritesManifestAndCurrent) {
+  auto set = NewSet();
+  ASSERT_OK(set->CreateNew());
+  EXPECT_EQ(Read(CurrentFileName(kDb)), "MANIFEST-000001\n");
+  EXPECT_EQ(test::ListDir(env_.get(), kDb),
+            (std::vector<std::string>{"CURRENT", "MANIFEST-000001"}));
+  auto recovered = NewSet();
+  ASSERT_OK(recovered->Recover());
+  EXPECT_EQ(recovered->current()->NumFiles(0), 0u);
+  EXPECT_EQ(recovered->current()->NumFiles(1), 0u);
+  EXPECT_EQ(recovered->last_sequence(), 0u);
+  EXPECT_EQ(recovered->log_number(), FileNumber(0));
+  EXPECT_EQ(recovered->manifest_number(), FileNumber(1));
+  EXPECT_GT(recovered->NewFileNumber(), FileNumber(1));
+}
+
+TEST_F(VersionSetTest, AppliedEditsAreRecovered) {
+  auto set = CreateAndRecover();
+  const FileMetaData l0 = Table(5, {PutEntry("b", 2, "v")});
+  const FileMetaData l1 = Table(6, {PutEntry("a", 1, "v"), PutEntry("c", 1, "v")});
+  VersionEdit edit;
+  edit.AddFile(0, l0);
+  edit.AddFile(1, l1);
+  edit.log_number = FileNumber(3);
+  set->SetLastSequence(42);
+  ASSERT_OK(set->LogAndApply(&edit));
+  EXPECT_EQ(set->current()->NumFiles(0), 1u);
+  EXPECT_EQ(set->current()->NumFiles(1), 1u);
+
+  auto recovered = NewSet();
+  ASSERT_OK(recovered->Recover());
+  const auto v = recovered->current();
+  ASSERT_EQ(v->NumFiles(0), 1u);
+  ASSERT_EQ(v->NumFiles(1), 1u);
+  EXPECT_EQ(v->files[0][0]->meta().number, FileNumber(5));
+  EXPECT_EQ(v->files[1][0]->meta().number, FileNumber(6));
+  EXPECT_EQ(v->files[1][0]->meta().smallest, l1.smallest);
+  EXPECT_EQ(recovered->last_sequence(), 42u);
+  EXPECT_EQ(recovered->log_number(), FileNumber(3));
+  // Numbers are never reused: above every table and manifest.
+  const FileNumber next = recovered->NewFileNumber();
+  EXPECT_GT(next, FileNumber(6));
+  EXPECT_GT(next, set->manifest_number());
+}
+
+TEST_F(VersionSetTest, DeletedFilesStayDeletedAfterRecovery) {
+  auto set = CreateAndRecover();
+  VersionEdit add;
+  add.AddFile(0, Table(5, {PutEntry("a", 1, "v")}));
+  add.AddFile(0, Table(6, {PutEntry("b", 2, "v")}));
+  ASSERT_OK(set->LogAndApply(&add));
+  VersionEdit del;
+  del.DeleteFile(0, FileNumber(5));
+  ASSERT_OK(set->LogAndApply(&del));
+
+  auto recovered = NewSet();
+  ASSERT_OK(recovered->Recover());
+  ASSERT_EQ(recovered->current()->NumFiles(0), 1u);
+  EXPECT_EQ(recovered->current()->files[0][0]->meta().number, FileNumber(6));
+}
+
+// Level 0 is newest first, whatever the order of the edits.
+TEST_F(VersionSetTest, Level0IsOrderedNewestFirst) {
+  auto set = CreateAndRecover();
+  for (uint64_t n : {7, 5, 9}) {
+    VersionEdit e;
+    e.AddFile(0, Table(n, {PutEntry("k", n, "v")}));
+    ASSERT_OK(set->LogAndApply(&e));
+  }
+  const auto& l0 = set->current()->files[0];
+  ASSERT_EQ(l0.size(), 3u);
+  EXPECT_EQ(l0[0]->meta().number, FileNumber(9));
+  EXPECT_EQ(l0[2]->meta().number, FileNumber(5));
+  auto recovered = NewSet();
+  ASSERT_OK(recovered->Recover());
+  EXPECT_EQ(recovered->current()->files[0][0]->meta().number, FileNumber(9));
+}
+
+TEST_F(VersionSetTest, EachSessionStartsANewManifest) {
+  auto first = CreateAndRecover();
+  VersionEdit e1;
+  e1.AddFile(0, Table(5, {PutEntry("a", 1, "v")}));
+  ASSERT_OK(first->LogAndApply(&e1));
+  const FileNumber m1 = first->manifest_number();
+  EXPECT_GT(m1, FileNumber(1));
+
+  auto second = NewSet();
+  ASSERT_OK(second->Recover());
+  VersionEdit e2;
+  e2.AddFile(0, Table(9, {PutEntry("b", 2, "v")}));
+  ASSERT_OK(second->LogAndApply(&e2));
+  EXPECT_GT(second->manifest_number(), m1);
+  const std::string newest = ManifestFileName(kDb, second->manifest_number());
+  EXPECT_EQ(Read(CurrentFileName(kDb)),
+            newest.substr(std::string(kDb).size() + 1) + "\n");
+
+  auto third = NewSet();
+  ASSERT_OK(third->Recover());
+  EXPECT_EQ(third->current()->NumFiles(0), 2u);
+}
+
+TEST_F(VersionSetTest, OverlappingLevel1FilesAreRejected) {
+  auto set = CreateAndRecover();
+  VersionEdit e1;
+  e1.AddFile(1, Table(5, {PutEntry("a", 1, "v"), PutEntry("m", 1, "v")}));
+  ASSERT_OK(set->LogAndApply(&e1));
+  VersionEdit e2;
+  e2.AddFile(1, Table(6, {PutEntry("k", 2, "v"), PutEntry("z", 2, "v")}));
+  EXPECT_TRUE(set->LogAndApply(&e2).is_corruption());
+  EXPECT_EQ(set->current()->NumFiles(1), 1u);  // unchanged
+  auto recovered = NewSet();
+  ASSERT_OK(recovered->Recover());
+  EXPECT_EQ(recovered->current()->NumFiles(1), 1u);
+}
+
+// The edits of one session are appended to one manifest.
+TEST_F(VersionSetTest, EditsOfOneSessionShareAManifest) {
+  auto set = CreateAndRecover();
+  VersionEdit e1;
+  e1.AddFile(0, Table(5, {PutEntry("a", 1, "v")}));
+  ASSERT_OK(set->LogAndApply(&e1));
+  VersionEdit e2;
+  e2.AddFile(0, Table(6, {PutEntry("b", 2, "v")}));
+  ASSERT_OK(set->LogAndApply(&e2));
+  int manifests = 0;
+  for (const auto& name : test::ListDir(env_.get(), kDb)) {
+    manifests += name.starts_with("MANIFEST-") ? 1 : 0;
+  }
+  EXPECT_EQ(manifests, 2);  // CreateNew's and this session's
+}
+
+// A file number named by an applied edit is not handed out again.
+TEST_F(VersionSetTest, NumbersOfAppliedFilesAreNotReused) {
+  auto set = CreateAndRecover();
+  VersionEdit edit;
+  edit.AddFile(0, Table(9, {PutEntry("a", 1, "v")}));
+  ASSERT_OK(set->LogAndApply(&edit));
+  EXPECT_GT(set->NewFileNumber().value, 9u);
+}
+
+// After recovery, file numbers go on from the manifest's next file number.
+TEST_F(VersionSetTest, RecoveryContinuesAtTheNextFileNumber) {
+  VersionEdit header = Header();
+  header.next_file_number = FileNumber(7);
+  WriteManifest({header});
+  auto set = NewSet();
+  ASSERT_OK(set->Recover());
+  EXPECT_EQ(set->NewFileNumber(), FileNumber(7));
+}
+
+TEST_F(VersionSetTest, DeletingAFileThatIsNotLiveIsRejected) {
+  auto set = CreateAndRecover();
+  VersionEdit e;
+  e.DeleteFile(0, FileNumber(77));
+  EXPECT_TRUE(set->LogAndApply(&e).is_invalid_argument());
+}
+
+class ReverseComparator final : public Comparator {
+ public:
+  int Compare(std::string_view a, std::string_view b) const override {
+    return BytewiseComparator()->Compare(b, a);
+  }
+  const char* Name() const override { return "test.ReverseComparator"; }
+};
+
+TEST_F(VersionSetTest, OtherComparatorIsInvalidArgument) {
+  CreateAndRecover();
+  static const ReverseComparator reverse;
+  const InternalKeyComparator other(&reverse);
+  Options options = options_;
+  options.comparator = &reverse;
+  VersionSet set(kDb, env_.get(), options, &other, nullptr);
+  const Status s = set.Recover();
+  EXPECT_TRUE(s.is_invalid_argument()) << s.to_string();
+  EXPECT_NE(s.message().find("lsm.BytewiseComparator"), std::string::npos);
+}
+
+TEST_F(VersionSetTest, MalformedCurrentIsCorruption) {
+  CreateAndRecover();
+  for (const std::string& contents :
+       {std::string(""), std::string("garbage\n"),
+        std::string("MANIFEST-000001"), std::string("000005.log\n"),
+        std::string("MANIFEST-000001\nMANIFEST-000002\n")}) {
+    Write(CurrentFileName(kDb), contents);
+    EXPECT_TRUE(NewSet()->Recover().is_corruption()) << contents;
+  }
+}
+
+TEST_F(VersionSetTest, MissingCurrentIsNotFound) {
+  EXPECT_TRUE(NewSet()->Recover().is_not_found());
+}
+
+TEST_F(VersionSetTest, CurrentNamingAMissingManifestIsCorruption) {
+  CreateAndRecover();
+  Write(CurrentFileName(kDb), "MANIFEST-000099\n");
+  EXPECT_TRUE(NewSet()->Recover().is_corruption());
+}
+
+TEST_F(VersionSetTest, MissingOrResizedTableIsCorruption) {
+  auto set = CreateAndRecover();
+  VersionEdit e;
+  e.AddFile(0, Table(5, {PutEntry("a", 1, "v")}));
+  ASSERT_OK(set->LogAndApply(&e));
+  set.reset();
+  const std::string table = TableFileName(kDb, FileNumber(5));
+  const std::string contents = Read(table);
+
+  Write(table, contents + "x");
+  EXPECT_TRUE(NewSet()->Recover().is_corruption());
+  ASSERT_OK(env_->RemoveFile(table));
+  const Status s = NewSet()->Recover();
+  EXPECT_TRUE(s.is_corruption()) << s.to_string();
+  EXPECT_NE(s.message().find("missing table"), std::string::npos);
+}
+
+TEST_F(VersionSetTest, EveryChangedByteOfTheManifestIsDetected) {
+  auto set = CreateAndRecover();
+  VersionEdit e;
+  e.AddFile(0, Table(5, {PutEntry("a", 1, "v")}));
+  ASSERT_OK(set->LogAndApply(&e));
+  const std::string manifest = ManifestFileName(kDb, set->manifest_number());
+  set.reset();
+  const std::string contents = Read(manifest);
+  for (size_t i = 0; i < contents.size(); ++i) {
+    std::string damaged = contents;
+    damaged[i] = static_cast<char>(damaged[i] ^ 0x40);
+    Write(manifest, damaged);
+    const Status s = NewSet()->Recover();
+    EXPECT_TRUE(s.is_corruption() || s.is_not_supported())
+        << "byte " << i << ": " << s.to_string();
+  }
+}
+
+TEST_F(VersionSetTest, ManifestRecordThatIsNotAnEditIsCorruption) {
+  std::unique_ptr<WritableFile> file;
+  ASSERT_OK(env_->NewWritableFile(ManifestFileName(kDb, FileNumber(1)), &file));
+  wal::Writer writer(file.get());
+  ASSERT_OK(writer.AddPut("", Encode(Header())));
+  ASSERT_OK(writer.AddDelete("x"));
+  ASSERT_OK(file->Close());
+  Write(CurrentFileName(kDb), "MANIFEST-000001\n");
+  EXPECT_TRUE(NewSet()->Recover().is_corruption());
+}
+
+TEST_F(VersionSetTest, ManifestDeletingAFileThatIsNotLiveIsCorruption) {
+  VersionEdit del;
+  del.DeleteFile(0, FileNumber(9));
+  WriteManifest({Header(), del});
+  EXPECT_TRUE(NewSet()->Recover().is_corruption());
+}
+
+TEST_F(VersionSetTest, ManifestWithoutCountersIsCorruption) {
+  VersionEdit only_name;
+  only_name.comparator_name = BytewiseComparator()->Name();
+  WriteManifest({only_name});
+  EXPECT_TRUE(NewSet()->Recover().is_corruption());
+}
+
+TEST_F(VersionSetTest, ManifestWithOverlappingLevel1IsCorruption) {
+  VersionEdit e = Header();
+  e.AddFile(1, Table(5, {PutEntry("a", 1, "v"), PutEntry("m", 1, "v")}));
+  e.AddFile(1, Table(6, {PutEntry("k", 2, "v"), PutEntry("z", 2, "v")}));
+  WriteManifest({e});
+  EXPECT_TRUE(NewSet()->Recover().is_corruption());
+}
+
+// Fail each file-system call of LogAndApply in turn (the first edit of a
+// session also writes a new manifest and CURRENT). A failed edit changes
+// nothing in memory; recovery afterwards succeeds and shows the edit or
+// not; and the next edit in the same session succeeds.
+TEST_F(VersionSetTest, EveryFailedCallOfLogAndApplyIsRecoverable) {
+  uint64_t k = 1;
+  for (;; ++k) {
+    ASSERT_LT(k, 200u);
+    env_ = NewMemEnv();
+    options_.env = env_.get();
+    ASSERT_OK(env_->CreateDir(kDb));
+    CreateAndRecover();
+    const FileMetaData m5 = Table(5, {PutEntry("a", 1, "v")});
+    const FileMetaData m6 = Table(6, {PutEntry("b", 2, "v")});
+    test::FaultInjectionEnv faulty(env_.get());
+    auto set = NewSet(&faulty);
+    ASSERT_OK(set->Recover());
+
+    faulty.FailNthCall(k);
+    VersionEdit e1;
+    e1.AddFile(0, m5);
+    const Status s = set->LogAndApply(&e1);
+    const bool injected = faulty.fault_injected();
+    faulty.ClearFaults();
+    if (!injected) {
+      ASSERT_OK(s);
+      break;
+    }
+    ASSERT_FALSE(s.ok()) << "call " << k;
+    EXPECT_EQ(set->current()->NumFiles(0), 0u) << "call " << k;
+
+    {
+      auto recovered = NewSet();
+      ASSERT_OK(recovered->Recover()) << "call " << k;
+      EXPECT_LE(recovered->current()->NumFiles(0), 1u);
+    }
+    VersionEdit e2;
+    e2.AddFile(0, m5);
+    e2.AddFile(0, m6);
+    ASSERT_OK(set->LogAndApply(&e2)) << "call " << k;
+    auto recovered = NewSet();
+    ASSERT_OK(recovered->Recover()) << "call " << k;
+    EXPECT_EQ(recovered->current()->NumFiles(0), 2u) << "call " << k;
+  }
+  EXPECT_GT(k, 5u);  // the loop reached the manifest, CURRENT and SyncDir
+}
+
+// ================================================================ Version
+
+class VersionTest : public VersionSetTest {
+ protected:
+  std::shared_ptr<TableFile> Open(const FileMetaData& meta) {
+    std::shared_ptr<TableFile> f;
+    EXPECT_OK(TableFile::Open(env_.get(), kDb, TableOpts(), nullptr, meta, &f));
+    return f;
+  }
+  struct Answer {
+    LookupResult result;
+    std::string value;
+    bool operator==(const Answer&) const = default;
+  };
+  Answer Get(const Version& v, const std::string& key,
+             SequenceNumber seq = kMaxSequenceNumber) {
+    Answer a{LookupResult::kNotPresent, ""};
+    EXPECT_OK(v.Get(LookupKey(key, seq), BytewiseComparator(), &a.value, &a.result));
+    return a;
+  }
+};
+
+TEST_F(VersionTest, GetReadsLevel0NewestFirstThenLevel1) {
+  Version v;
+  v.files[0].push_back(Open(Table(7, {PutEntry("k", 7, "v7"), DeleteEntry("d", 6)})));
+  v.files[0].push_back(Open(Table(5, {PutEntry("k", 5, "v5"), PutEntry("x", 4, "x4")})));
+  v.files[1].push_back(Open(Table(2, {PutEntry("a", 1, "a1"), PutEntry("d", 1, "d1")})));
+  v.files[1].push_back(Open(Table(3, {PutEntry("k", 2, "k2"), PutEntry("z", 2, "z2")})));
+  ASSERT_OK(v.CheckInvariants(BytewiseComparator()));
+
+  const Answer found_k{LookupResult::kFound, "v7"};
+  EXPECT_EQ(Get(v, "k"), found_k);
+  EXPECT_EQ(Get(v, "d").result, LookupResult::kDeleted);  // L0 tombstone wins
+  EXPECT_EQ(Get(v, "x"), (Answer{LookupResult::kFound, "x4"}));
+  EXPECT_EQ(Get(v, "a"), (Answer{LookupResult::kFound, "a1"}));
+  EXPECT_EQ(Get(v, "z"), (Answer{LookupResult::kFound, "z2"}));
+  EXPECT_EQ(Get(v, "e").result, LookupResult::kNotPresent);  // between L1 files
+  EXPECT_EQ(Get(v, "zz").result, LookupResult::kNotPresent);
+  EXPECT_EQ(Get(v, "").result, LookupResult::kNotPresent);
+  // Older snapshots see older versions.
+  EXPECT_EQ(Get(v, "k", 5), (Answer{LookupResult::kFound, "v5"}));
+  EXPECT_EQ(Get(v, "k", 3), (Answer{LookupResult::kFound, "k2"}));
+  EXPECT_EQ(Get(v, "k", 1).result, LookupResult::kNotPresent);
+  EXPECT_EQ(Get(v, "d", 5), (Answer{LookupResult::kFound, "d1"}));
+}
+
+TEST_F(VersionTest, CheckInvariantsFindsOverlapsAndBadOrder) {
+  const auto a_m = Open(Table(2, {PutEntry("a", 1, "v"), PutEntry("m", 1, "v")}));
+  const auto k_z = Open(Table(3, {PutEntry("k", 1, "v"), PutEntry("z", 1, "v")}));
+  const auto n_z = Open(Table(4, {PutEntry("n", 1, "v"), PutEntry("z", 1, "v")}));
+  {
+    Version v;
+    v.files[1] = {a_m, k_z};
+    EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption());
+  }
+  {
+    Version v;
+    v.files[1] = {n_z, a_m};  // unsorted
+    EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption());
+  }
+  {
+    Version v;
+    v.files[1] = {a_m, n_z};
+    EXPECT_OK(v.CheckInvariants(BytewiseComparator()));
+    v.files[0] = {a_m, k_z};  // oldest first
+    EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption());
+  }
+}
+
+TEST_F(VersionTest, CheckInvariantsFindsAnInvertedKeyRange) {
+  FileMetaData meta = Table(2, {PutEntry("a", 1, "v"), PutEntry("m", 1, "v")});
+  std::swap(meta.smallest, meta.largest);
+  for (int level = 0; level < kNumLevels; ++level) {
+    Version v;
+    v.files[level] = {Open(meta)};
+    EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption()) << level;
+  }
+}
+
+// Two Level-1 files that share a user key overlap, even at their ends.
+TEST_F(VersionTest, Level1FilesSharingAUserKeyOverlap) {
+  const auto a_m = Open(Table(2, {PutEntry("a", 1, "v"), PutEntry("m", 2, "v")}));
+  const auto m_z = Open(Table(3, {PutEntry("m", 1, "v"), PutEntry("z", 1, "v")}));
+  Version v;
+  v.files[1] = {a_m, m_z};
+  EXPECT_TRUE(v.CheckInvariants(BytewiseComparator()).is_corruption());
+}
+
+TEST_F(VersionTest, FailedOpenLeavesNoTableFile) {
+  const FileMetaData meta = Table(5, {PutEntry("a", 1, "v")});
+  auto f = Open(meta);
+  FileMetaData missing = meta;
+  missing.number = FileNumber(9);
+  EXPECT_TRUE(TableFile::Open(env_.get(), kDb, TableOpts(), nullptr, missing, &f)
+                  .is_corruption());
+  EXPECT_EQ(f, nullptr);
+}
+
+TEST_F(VersionTest, TableFileIsDeletedOnlyWhenObsoleteAndUnreferenced) {
+  const FileMetaData meta = Table(5, {PutEntry("a", 1, "v")});
+  const std::string fname = TableFileName(kDb, FileNumber(5));
+  Open(meta).reset();
+  EXPECT_TRUE(env_->FileExists(fname));  // not obsolete
+
+  auto f = Open(meta);
+  auto reader = f;  // e.g. an iterator's Version
+  f->MarkObsolete();
+  f.reset();
+  EXPECT_TRUE(env_->FileExists(fname));
+  reader.reset();
+  EXPECT_FALSE(env_->FileExists(fname));
+}
+
+}  // namespace
+}  // namespace lsm

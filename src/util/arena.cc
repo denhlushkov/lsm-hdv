@@ -10,12 +10,6 @@ constexpr size_t kAlign = alignof(std::max_align_t);
 static_assert((kAlign & (kAlign - 1)) == 0, "alignment must be a power of 2");
 }  // namespace
 
-Arena::~Arena() {
-  for (char* block : blocks_) {
-    delete[] block;
-  }
-}
-
 char* Arena::Allocate(size_t bytes) {
   assert(bytes > 0);
   if (bytes <= alloc_bytes_remaining_) {
@@ -60,8 +54,9 @@ char* Arena::AllocateFallback(size_t bytes) {
 }
 
 char* Arena::AllocateNewBlock(size_t block_bytes) {
-  char* result = new char[block_bytes];
-  blocks_.push_back(result);
+  // make_unique_for_overwrite: unlike make_unique, the block is not zeroed.
+  blocks_.push_back(std::make_unique_for_overwrite<char[]>(block_bytes));
+  char* result = blocks_.back().get();
   memory_usage_.fetch_add(block_bytes + sizeof(char*),
                           std::memory_order_relaxed);
   return result;

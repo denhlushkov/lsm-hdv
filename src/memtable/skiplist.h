@@ -24,7 +24,9 @@ inline constexpr int kSkipListMaxHeight = 16;
 inline constexpr uint64_t kSkipListBranching = 4;  // p = 1 / 4
 
 // Draws a node height from the geometric distribution described above.
-inline int RandomSkipListHeight(Random* rnd) {
+// Rng is Random, or a stub with OneIn() in tests.
+template <class Rng>
+int RandomSkipListHeight(Rng* rnd) {
   int height = 1;
   while (height < kSkipListMaxHeight && rnd->OneIn(kSkipListBranching)) {
     ++height;
@@ -43,8 +45,9 @@ class SkipList {
   SkipList(const SkipList&) = delete;
   SkipList& operator=(const SkipList&) = delete;
 
-  // REQUIRES: nothing equal to key is currently in the list; external sync.
-  void Insert(const Key& key);
+  // Inserts key unless an equal key is already present (then returns false
+  // and changes nothing). REQUIRES: external synchronization of writers.
+  bool Insert(const Key& key);
 
   bool Contains(const Key& key) const;
 
@@ -154,6 +157,8 @@ typename SkipList<Key, Comparator>::Node* SkipList<Key, Comparator>::NewNode(
   char* const mem = arena_->AllocateAligned(
       sizeof(Node) + sizeof(std::atomic<Node*>) * static_cast<size_t>(height - 1));
   Node* node = new (mem) Node(key);
+  // next_[0] is constructed by Node's constructor; construct the others.
+  // Insert() sets every link before the node is published.
   for (int i = 1; i < height; ++i) {
     new (&node->next_[i]) std::atomic<Node*>(nullptr);
   }
@@ -234,12 +239,15 @@ typename SkipList<Key, Comparator>::Node* SkipList<Key, Comparator>::FindLast()
 }
 
 template <typename Key, class Comparator>
-void SkipList<Key, Comparator>::Insert(const Key& key) {
+bool SkipList<Key, Comparator>::Insert(const Key& key) {
   Node* prev[kSkipListMaxHeight];
   Node* x = FindGreaterOrEqual(key, prev);
-  // Duplicate keys are not allowed.
-  assert(x == nullptr || compare_(key, x->key) != 0);
-  (void)x;
+  // Duplicate keys are rejected (checked in every build, not only by an
+  // assert): the neighbouring node is already at hand, so it costs one
+  // comparison.
+  if (x != nullptr && compare_(key, x->key) == 0) {
+    return false;
+  }
 
   const int height = RandomSkipListHeight(&rnd_);
   if (height > CurrentMaxHeight()) {
@@ -260,6 +268,7 @@ void SkipList<Key, Comparator>::Insert(const Key& key) {
     prev[i]->SetNext(i, x);
   }
   size_.fetch_add(1, std::memory_order_release);
+  return true;
 }
 
 template <typename Key, class Comparator>

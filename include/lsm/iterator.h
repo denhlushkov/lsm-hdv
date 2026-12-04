@@ -1,4 +1,13 @@
 // Iterator interface (design doc, section 5).
+//
+// Contract shared by every implementation (block, table, MemTable, merging
+// and engine iterators; checked by one contract test):
+//  * An iterator is either positioned at an entry (Valid()) or not.
+//  * Errors are sticky: once status() is non-OK it stays non-OK for the
+//    lifetime of the iterator, Valid() is false, and further Seek*/Next
+//    calls do nothing. A scan can therefore check status() once, at the end.
+//  * key() and value() REQUIRE Valid(). The returned views stay valid until
+//    the iterator is moved or destroyed.
 #pragma once
 
 #include <memory>
@@ -15,7 +24,6 @@ class Iterator {
   Iterator& operator=(const Iterator&) = delete;
   virtual ~Iterator() = default;
 
-  // An iterator is either positioned at an entry or is not valid.
   virtual bool Valid() const = 0;
   // Position at the first entry of the source.
   virtual void SeekToFirst() = 0;
@@ -23,16 +31,15 @@ class Iterator {
   virtual void Seek(std::string_view target) = 0;
   // Advance to the next entry. REQUIRES: Valid().
   virtual void Next() = 0;
-  // The returned views stay valid until the iterator is moved or destroyed.
+  // REQUIRES: Valid().
   virtual std::string_view key() const = 0;
+  // REQUIRES: Valid().
   virtual std::string_view value() const = 0;
-  // Non-OK if an error (e.g. on-disk corruption) has been encountered.
+  // The first error met by this iterator, or OK (see the contract above).
   virtual Status status() const = 0;
 };
 
-// An iterator over nothing; status() is OK.
-std::unique_ptr<Iterator> NewEmptyIterator();
-// An iterator over nothing that reports the given error status.
+// An iterator over nothing that reports the given status.
 std::unique_ptr<Iterator> NewErrorIterator(const Status& status);
 
 }  // namespace lsm

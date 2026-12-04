@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 namespace lsm {
@@ -15,7 +16,6 @@ class Arena {
   Arena() = default;
   Arena(const Arena&) = delete;
   Arena& operator=(const Arena&) = delete;
-  ~Arena();
 
   // Returns a pointer to a newly allocated block of `bytes` bytes (> 0).
   char* Allocate(size_t bytes);
@@ -34,7 +34,7 @@ class Arena {
 
   char* alloc_ptr_ = nullptr;
   size_t alloc_bytes_remaining_ = 0;
-  std::vector<char*> blocks_;
+  std::vector<std::unique_ptr<char[]>> blocks_;
   std::atomic<size_t> memory_usage_{0};
 };
 

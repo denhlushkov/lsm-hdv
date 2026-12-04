@@ -25,6 +25,9 @@ set(LSM_UNIT_TESTS
   block_test.cc
   table_test.cc
   builder_test.cc
+  version_test.cc
+  compaction_test.cc
+  engine_test.cc
 )
 
 add_executable(lsm_tests ${LSM_UNIT_TESTS})

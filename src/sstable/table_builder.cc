@@ -14,10 +14,9 @@ TableBuilder::TableBuilder(const TableOptions& options, WritableFile* file)
       data_block_(options.block_restart_interval, options.comparator),
       // Index entries are looked up by binary search over every entry.
       index_block_(1, options.comparator) {
-  if (options_.bloom_bits_per_key > 0) {
-    filter_policy_ =
-        std::make_unique<BloomFilterPolicy>(options_.bloom_bits_per_key);
-    filter_builder_ = std::make_unique<FilterBlockBuilder>(filter_policy_.get());
+  assert(options.block_size > 0);
+  if (auto policy = BloomFilterPolicy::Create(options_.bloom_bits_per_key)) {
+    filter_builder_.emplace(*policy);
   }
 }
 
@@ -29,6 +28,14 @@ TableBuilder::~TableBuilder() {
 void TableBuilder::Add(std::string_view key, std::string_view value) {
   assert(!closed_);
   if (!ok()) {
+    return;
+  }
+  if (key.size() > kMaxKeySize + kTagSize || value.size() > kMaxValueSize) {
+    status_ = Status::InvalidArgument("sstable entry exceeds the size limit");
+    return;
+  }
+  if (!options_.comparator->IsWellFormed(key)) {
+    status_ = Status::InvalidArgument("malformed key for this comparator");
     return;
   }
   if (num_entries_ > 0 && options_.comparator->Compare(key, last_key_) <= 0) {
@@ -106,6 +113,9 @@ Status TableBuilder::Finish() {
     Footer footer;
     footer.set_filter_handle(filter_handle);
     footer.set_index_handle(index_handle);
+    footer.set_flags(options_.filter_on_user_key ? Footer::kFlagFilterOnUserKey
+                                                 : 0);
+    footer.set_comparator_id(Footer::ComparatorId(options_.comparator->Name()));
     std::string encoded;
     footer.EncodeTo(&encoded);
     status_ = file_->Append(encoded);

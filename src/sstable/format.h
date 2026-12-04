@@ -1,19 +1,26 @@
-// SSTable file layout (design doc, section 4.3):
+// SSTable file layout (design doc, sections 4.3 and 9.2):
 //
 //   [data block 0][trailer] ... [data block N][trailer]
 //   [filter block][trailer]            (absent if filters are disabled)
 //   [index block][trailer]
-//   [footer: 48 bytes]
+//   [footer: 56 bytes]
 //
 // Every block is followed by a 4-byte trailer holding the CRC32 of the block
 // contents, so corruption is detected before a block is parsed.
 //
-// Footer (fixed 48 bytes, little-endian):
-//   filter handle  offset u64 | size u64     (size 0 = no filter)
-//   index handle   offset u64 | size u64
-//   format version u32                        (= 1)
-//   footer CRC32   u32  (over the preceding 36 bytes)
-//   magic number   u64  0xDB47534D5F4B5631
+// Footer (fixed 56 bytes, little-endian), format version 2:
+//   offset  0  filter handle  offset u64 | size u64   (size 0 = no filter)
+//   offset 16  index handle   offset u64 | size u64
+//   offset 32  format version u32                     (= 2)
+//   offset 36  flags          u32  bit 0: filter built over user keys
+//   offset 40  comparator id  u32  CRC32 of the comparator's Name()
+//   offset 44  footer CRC32   u32  over bytes [0, 44)
+//   offset 48  magic number   u64  0xDB47534D5F4B5631
+// On disk the magic number is the bytes 31 56 4B 5F 4D 53 47 DB
+// ("1VK_MSG" followed by 0xDB).
+//
+// The flags and the comparator id record how the table was written: a
+// table opened with a different comparator or filter mode is rejected.
 #pragma once
 
 #include <cstdint>
@@ -43,6 +50,7 @@ class BlockHandle {
   void set_size(uint64_t size) { size_ = size; }
 
   void EncodeTo(std::string* dst) const;
+  // Corruption for a truncated or malformed encoding.
   Status DecodeFrom(std::string_view* input);
 
  private:
@@ -52,26 +60,62 @@ class BlockHandle {
 
 class Footer {
  public:
-  static constexpr size_t kEncodedLength = 48;
-  static constexpr uint32_t kFormatVersion = 1;
+  // Named offsets of the footer fields.
+  static constexpr size_t kFilterHandleOffset = 0;
+  static constexpr size_t kIndexHandleOffset = 16;
+  static constexpr size_t kVersionOffset = 32;
+  static constexpr size_t kFlagsOffset = 36;
+  static constexpr size_t kComparatorIdOffset = 40;
+  static constexpr size_t kCrcOffset = 44;
+  static constexpr size_t kMagicOffset = 48;
+  static constexpr size_t kEncodedLength = 56;
+  static_assert(kIndexHandleOffset == kFilterHandleOffset + 16);
+  static_assert(kVersionOffset == kIndexHandleOffset + 16);
+  static_assert(kFlagsOffset == kVersionOffset + 4);
+  static_assert(kComparatorIdOffset == kFlagsOffset + 4);
+  static_assert(kCrcOffset == kComparatorIdOffset + 4);
+  static_assert(kMagicOffset == kCrcOffset + 4);
+  static_assert(kEncodedLength == kMagicOffset + 8);
+
+  static constexpr uint32_t kFormatVersion = 2;
+  static constexpr uint32_t kFlagFilterOnUserKey = 1u << 0;
+  static constexpr uint32_t kKnownFlags = kFlagFilterOnUserKey;
 
   const BlockHandle& filter_handle() const { return filter_handle_; }
   const BlockHandle& index_handle() const { return index_handle_; }
+  uint32_t flags() const { return flags_; }
+  uint32_t comparator_id() const { return comparator_id_; }
   void set_filter_handle(const BlockHandle& h) { filter_handle_ = h; }
   void set_index_handle(const BlockHandle& h) { index_handle_ = h; }
+  void set_flags(uint32_t flags) { flags_ = flags; }
+  void set_comparator_id(uint32_t id) { comparator_id_ = id; }
 
+  // Appends exactly kEncodedLength bytes to *dst (dst may be non-empty).
   void EncodeTo(std::string* dst) const;
-  // input must be exactly kEncodedLength bytes.
+  // input must be exactly kEncodedLength bytes. Corruption for a bad magic
+  // number or CRC; NotSupported for another format version or unknown
+  // flags.
   Status DecodeFrom(std::string_view input);
+
+  // The fingerprint stored in the comparator id field.
+  static uint32_t ComparatorId(std::string_view comparator_name);
 
  private:
   BlockHandle filter_handle_;
   BlockHandle index_handle_;
+  uint32_t flags_ = 0;
+  uint32_t comparator_id_ = 0;
 };
 
-// Reads the block identified by handle and verifies its trailer CRC.
-// data_limit is the end of the block area (file size minus footer); handles
-// pointing outside of it are rejected before any allocation happens.
+// True if the block at handle plus its trailer lies inside [0, data_limit).
+// Overflow safe for any handle.
+bool BlockInRange(const BlockHandle& handle, uint64_t data_limit);
+
+// Reads the block identified by handle into *contents (reusing its memory)
+// and verifies its trailer CRC if verify_checksum. data_limit is the end of
+// the block area (file size minus footer); handles pointing outside of it
+// are rejected (Corruption) before anything is allocated. On an error
+// *contents is empty.
 Status ReadBlock(const RandomAccessFile* file, uint64_t data_limit,
                  const BlockHandle& handle, bool verify_checksum,
                  std::string* contents);

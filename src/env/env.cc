@@ -4,6 +4,14 @@
 
 namespace lsm {
 
+std::string DirName(const std::string& path) {
+  const size_t pos = path.find_last_of("/\\");
+  if (pos == std::string::npos) {
+    return std::string();
+  }
+  return path.substr(0, pos);
+}
+
 Status WriteStringToFile(Env* env, std::string_view data,
                          const std::string& fname, bool sync) {
   std::unique_ptr<WritableFile> file;
@@ -18,8 +26,9 @@ Status WriteStringToFile(Env* env, std::string_view data,
   if (s.ok()) {
     s = file->Close();
   }
+  file.reset();
   if (!s.ok()) {
-    env->RemoveFile(fname);
+    env->RemoveFile(fname).IgnoreError();  // best effort
   }
   return s;
 }

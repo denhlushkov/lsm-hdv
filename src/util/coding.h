@@ -62,8 +62,6 @@ const char* GetVarint64Ptr(const char* p, const char* limit, uint64_t* value);
 
 // Consume a value from the front of *input. Return false on malformed input
 // (in which case *input is unspecified).
-bool GetFixed32(std::string_view* input, uint32_t* value);
-bool GetFixed64(std::string_view* input, uint64_t* value);
 bool GetVarint32(std::string_view* input, uint32_t* value);
 bool GetVarint64(std::string_view* input, uint64_t* value);
 bool GetLengthPrefixedSlice(std::string_view* input, std::string_view* result);
